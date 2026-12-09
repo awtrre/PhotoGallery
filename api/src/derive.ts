@@ -354,41 +354,16 @@ export type DeriveContext = {
   stats: Stats
   mu: Float32Array
   moments: MomentLoadRow[] // 其他天已有的瞬间(这批之前 90 天内)
-  /** 其他天全部瞬间的中心(归一化的原始向量,来自 moment_packs),算独特性。不给:能沿用旧值的照片沿用,
-   *  有照片要重算时只返回 needRefs(调用方读了全部瞬间中心再算一遍) */
-  refs?: { id: string; day: number; vec: Float32Array }[]
-  /** 这批天上次的结果,用来沿用独特性(见 UNIQ_REUSE) */
-  prev?: PrevDerive
+  /** 其他天全部瞬间的中心(归一化的原始向量,来自 moment_packs),算独特性 */
+  refs: { id: string; day: number; vec: Float32Array }[]
   /** 其他天的独特性、瞬间大小 / 时长 / 新颖度 / 显著性分布(总和 − 这批天的旧贡献);这批新算的值会加进去 */
   dists: Record<'uniq' | 'groups' | 'dur' | 'nov' | 'sal', Dist>
 }
 
-/**
- * UNIQ_REUSE:独特性 = 到其他瞬间的距离,别的天变了它几乎不动(线上数据全库重算和库里存的值秩相关 1.0,中位差 0.0001)。
- * 所以一天的瞬间(id、中心向量)一个不差、照片还在原来的瞬间里、自己的图片向量也没变(parts.vh 指纹)时,沿用上次的值;
- * 只有瞬间变了的天(新照片、改时间 / 地点切开了……)才要和全库的瞬间比,改人名、收藏这些标脏的天不用读全部瞬间中心
- */
-export type PrevDerive = {
-  /** 照片 → 上次的瞬间、独特性、向量指纹 */
-  assets: Map<string, { moment: string; uniq: number | null; vh: string | null }>
-  /** 天 → (瞬间 id → 中心向量 hex) */
-  moments: Map<number, Map<string, string | null>>
-}
-
-/** 图片向量的指纹(FNV-1a,8 位十六进制):向量变了(重新分析)就不沿用独特性 */
-export function vecHash(v: Float32Array): string {
-  const u = new Uint32Array(v.buffer, v.byteOffset, v.length)
-  let h = 0x811c9dc5
-  for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 0x01000193)
-  return (h >>> 0).toString(16).padStart(8, '0')
-}
-
 export type DeriveResult = {
-  /** 有照片要重算独特性,但没给 refs:读全部瞬间中心后再调一次(这次的结果不能用) */
-  needRefs?: boolean
   derived: DerivedRow[]
   moments: MomentRow[]
-  stats: { assets: number; analyzed: number; eligible: number; groups: number; multiGroups: number; moments: number; inferredPlaces: number; uniqReused: number }
+  stats: { assets: number; analyzed: number; eligible: number; groups: number; multiGroups: number; moments: number; inferredPlaces: number }
 }
 
 /** assets:要重算的那些逻辑日里的全部照片(每天必须是完整的一天) */
@@ -604,37 +579,14 @@ export function deriveDays(assets: DAsset[], ctx: DeriveContext): DeriveResult {
   const momentOf = new Map(fresh.map((m) => [m.id, m]))
 
   // ---- 5.5 照片分 ----
-  // 独特性:到最近 10 个其他瞬间中心(去均值)的平均距离;其他天的来自 moment_packs,这批的是刚算的。瞬间没变的天沿用上次的(UNIQ_REUSE)
-  const sameDays = new Set<number>()
-  if (ctx.prev) {
-    const freshByDay = new Map<number, Mo[]>()
-    for (const m of fresh) freshByDay.set(m.day, [...(freshByDay.get(m.day) ?? []), m])
-    const hexOf = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('').toUpperCase()
-    for (const day of byDay.keys()) {
-      const was = ctx.prev.moments.get(day)
-      const now = freshByDay.get(day) ?? []
-      if (was && was.size === now.length && now.every((m) => was.has(m.id) && was.get(m.id) === (m.centroid ? hexOf(m.centroid) : null))) sameDays.add(day)
-    }
-  }
-  let cens: { id: string; cen: Float32Array | null }[] | null = null
-  let needRefs = false, reused = 0
+  // 独特性:到最近 10 个其他瞬间中心(去均值)的平均距离;其他天的来自 moment_packs,这批的是刚算的
+  const cens: { id: string; cen: Float32Array | null }[] = [...ctx.refs.map((x) => ({ id: x.id, cen: centered(x.vec, mu) })), ...fresh]
   const near = new Float64Array(D.UNIQ_NEAREST)
   for (const a of analyzed) {
     if (!eligible.has(a.id)) continue
     const v = cvec.get(a.id)
     const row = derived.get(a.id)!
     if (!v) continue
-    const p = ctx.prev?.assets.get(a.id)
-    if (p && p.uniq !== null && p.moment === row.moment_id && p.vh === vecHash(a.vec!) && sameDays.has(row.day)) {
-      row.uniq = p.uniq
-      reused++
-      continue
-    }
-    if (!ctx.refs) {
-      needRefs = true
-      continue
-    }
-    cens ??= [...ctx.refs.map((x) => ({ id: x.id, cen: centered(x.vec, mu) })), ...fresh]
     near.fill(Infinity)
     for (const m of cens) {
       if (!m.cen || m.id === row.moment_id) continue
@@ -668,18 +620,17 @@ export function deriveDays(assets: DAsset[], ctx: DeriveContext): DeriveResult {
       tech: a.sharp !== null ? tech(a) : 0.5, // 技术质量:不加权,乘在最后(拍糊了整体打折)
     }
     row.photo_score = r3(photoScore(parts)) // 权重和质量折扣见 5.5(weights.ts)
-    row.parts = JSON.stringify({ ...Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, r3(v)])), vh: vecHash(a.vec!) })
+    row.parts = JSON.stringify(Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, r3(v)])))
     if (row.uniq !== null) row.uniq = Math.round(row.uniq * 1e5) / 1e5
   }
 
   return {
-    ...(needRefs ? { needRefs } : {}),
     derived: [...derived.values()],
     moments: fresh.map(({ members: _m, city: _c, cen: _e, fresh: _f, ...m }) => {
       const { isNew: _n, ...rest } = m as typeof m & { isNew?: number }
       return { ...rest, novelty: rest.novelty === null ? null : Math.round(rest.novelty * 1e5) / 1e5, score: r3(rest.score) }
     }),
-    stats: { assets: assets.length, analyzed: analyzed.length, eligible: eligible.size, groups: groupCount, multiGroups, moments: fresh.length, inferredPlaces, uniqReused: reused },
+    stats: { assets: assets.length, analyzed: analyzed.length, eligible: eligible.size, groups: groupCount, multiGroups, moments: fresh.length, inferredPlaces },
   }
 }
 
