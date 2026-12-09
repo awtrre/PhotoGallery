@@ -1358,9 +1358,10 @@ async function refreshMemoryDays(db: D1Database): Promise<{ days: number; left: 
     )
   stmts.push(
     db.prepare('DELETE FROM memory_days WHERE day IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(gone)),
-    // 读完之后又被标脏的(marked_at 变了)留着,下次再算
+    // 读完之后又被标脏的(marked_at 变了)留着,下次再算。按主键逐个找(读量 = 这一批的天数);
+    // 不要写成 WHERE EXISTS (… json_each …):那样是整张表逐行对比,读量 = 待办天数 × 批大小,整库重算时随天数平方涨
     db
-      .prepare(`DELETE FROM memory_dirty WHERE EXISTS (SELECT 1 FROM json_each(?1) j WHERE json_extract(j.value, '$[0]') = memory_dirty.day AND json_extract(j.value, '$[1]') = memory_dirty.marked_at)`)
+      .prepare(`DELETE FROM memory_dirty WHERE (day, marked_at) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))`)
       .bind(JSON.stringify(batch.map((r) => [r.day, r.marked_at]))),
     writeState(db, 'memory_themes', totals),
   )
