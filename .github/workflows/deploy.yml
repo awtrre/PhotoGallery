@@ -19,8 +19,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -30,7 +30,7 @@ jobs:
       - run: npm ci --prefix api
       - run: npm ci --prefix web
       # 照片分析的模型构建时从 HuggingFace 下载(web/vite.config.ts),按配置缓存
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: web/models-cache
           key: models-${{ hashFiles('web/vite.config.ts') }}
@@ -38,7 +38,7 @@ jobs:
         run: web/node_modules/.bin/tsc --noEmit -p api
       - name: Build web
         run: npm --prefix web run build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
         with:
           name: web-dist
@@ -59,9 +59,9 @@ jobs:
             echo "::notice::没有设置 CLOUDFLARE_API_TOKEN,只检查不部署(见 README 的“部署”)"
             echo "skip=1" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.token.outputs.skip != '1'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.token.outputs.skip != '1'
         with:
           node-version: 24
@@ -69,7 +69,7 @@ jobs:
           cache-dependency-path: api/package-lock.json
       - run: npm ci --prefix api
         if: steps.token.outputs.skip != '1'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: steps.token.outputs.skip != '1'
         with:
           name: web-dist
