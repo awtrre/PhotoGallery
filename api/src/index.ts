@@ -6,9 +6,9 @@ import { stageZip, ZipLimitError, ZipFormatError, ZipCorruptError } from './zip'
 import { authRoutes, requireAuth, type AuthEnv } from './auth'
 import { buildStats, D, dayContribs, packOf, repack, unpackMoments, type Pack, decodeVec, deriveDays, dot, encodeVec, hexToBytes, loadSql, logicalDay, MOMENTS_SQL, percentiler, quantile, toDAsset, type LoadRow, type MomentLoadRow } from './derive'
 import { Dist, distsFrom, type DenseHist, type Edges, type SparseHist } from './hist'
-import { faceSharpDist, Rebuild, type FaceSharpDist, REBUILD_ASSETS_SQL, REBUILD_CLIP_SQL, REBUILD_MOMENTS_SQL, type RebuildAsset, type RebuildMoment } from './stats'
+import { faceSharpDist, Rebuild, rebuildEdges, type FaceSharpDist, REBUILD_RANGE_ASSETS_SQL, REBUILD_RANGE_MOMENTS_SQL, REBUILD_SAMPLE_ASSETS_SQL, REBUILD_SAMPLE_FACES_SQL, REBUILD_SAMPLE_MOMENTS_SQL, type RebuildAsset, type RebuildMoment } from './stats'
 import { batchSize, buildPool, centered, drawBatch, F, poolSize, type FeaturedCand } from './featured'
-import { assignAndCluster, coherence, personShown, simToPerson, personStats, P as PEOPLE, rankPeople, type AssignResult, type FaceSharp, type PFace } from './people'
+import { assignAndCluster, assignCost, coherence, personShown, simToPerson, personPicks, type LightFace, P as PEOPLE, rankPeople, type AssignResult, type FaceSharp, type PFace } from './people'
 import {
   addHist, bestTheme, buildSpecs, decodeSims, encodeSims, examined, feedbackKey, M, mmrPick, plan, poolFor, scoreAll, shelve, specSig, statsOf, summarizeDay, themeCuts, timeliness,
   type Candidate, type DayHist, type DaySum, type Existing, type MemoryStats, type MMoment, type Plan, type Spec, type SPhoto, type ThemeTotals,
@@ -690,6 +690,10 @@ app.post('/api/admin/backfill-time', async (c) => {
 const DERIVE_DAYS_PER_RUN = 60
 /** 一批最多算这么多张(按每天的照片数凑天数,至少 1 天):免费版每次调用 CPU 很紧(超了被平台掐掉),一批的计算量跟张数走,不跟天数走 */
 const DERIVE_ASSETS_PER_RUN = 100
+/** 独特性要拿一批里的每张照片和全库每个瞬间比,计算量 = 张数 × 瞬间数。瞬间多了就少算几张(最少 DERIVE_ASSETS_MIN 张),
+ *  每次调用的 CPU 不随库变大;结果和一次算 100 张完全一样,只是多跑几次(每天新进的照片本来就有上限) */
+const DERIVE_UNIQ_BUDGET = 300_000
+const DERIVE_ASSETS_MIN = 10
 /** 每天第一步做完后过多久再跑派生计算(等新照片打完标签、解析完地点) */
 const DAILY_DERIVE_DELAY_S = 1800
 /** 一批只取最新的脏日期往前 180 天内的:前后各读 180 天的瞬间,读量和库多大无关(12.1 第 2 条) */
@@ -726,7 +730,7 @@ const meanOf = (n: number, vsum: Float64Array) => {
   return m
 }
 
-/** 全库总和(stat_totals('all'))和格子;还没回填过、或者图片向量模型换了,返回 null(要先 POST /api/admin/stats/rebuild) */
+/** 全库总和(stat_totals('all'))和格子;还没建过、或者图片向量模型换了,返回 null(派生计算会先整库重建一次,见 startStatsRebuild) */
 type Totals = { n: number; vsum: Float64Array; hist: DenseHist; edges: Edges }
 async function readTotals(db: D1Database): Promise<Totals | null> {
   const [row, edges] = await Promise.all([
@@ -755,12 +759,16 @@ async function deriveLock(db: D1Database, on: boolean) {
   return r.meta.changes > 0
 }
 
-type DeriveRun = { days: number; left: number; busy?: true; budget?: true; notReady?: true }
+type DeriveRun = { days: number; left: number; busy?: true; budget?: true; notReady?: true; rebuilding?: RebuildStep }
 /** 重算一批脏日期的重复组、瞬间、地点补全、照片分。一批的删除和写入在同一个 batch(事务)里 */
 async function runDerive(env: Bindings): Promise<DeriveRun> {
   const db = env.photogallery_d1
   if (!(await deriveLock(db, true))) return { days: 0, left: 0, busy: true }
   try {
+    // 整库重建每天摘要没做完时先接着做(这时不能派生:每天摘要和全库总和要对得上);新装的库、换了图片模型时从这里开始建
+    let st = await readState<RebuildState>(db, 'stats_rebuild')
+    if (!st && !(await readTotals(db))) st = await startStatsRebuild(db)
+    if (st) return { days: 0, left: await dirtyLeft(db), rebuilding: await statsRebuildStep(db, st) }
     return await deriveBatch(db)
   } finally {
     await deriveLock(db, false)
@@ -845,14 +853,11 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
   const [writes, firstTotals] = await Promise.all([readState<{ day: number; n: number }>(db, 'derive_writes'), readTotals(db)])
   const written = writes?.day === utcDay ? writes.n : 0
   if (written >= DERIVE_WRITES_PER_DAY) return { days: 0, left: await dirtyLeft(db), budget: true }
-  let totals = firstTotals
-  if (!totals) {
-    // 新装的库(或图片向量模型换了):先把每天摘要整个建一次(已经在派生锁里)。新库照片少,很快;库很大时也可以手动 POST /api/admin/stats/rebuild
-    console.log('[派生计算] 还没有每天摘要,先建一次', await rebuildStats(db))
-    totals = await readTotals(db)
-    if (!totals) return { days: 0, left: await dirtyLeft(db), notReady: true }
-  }
-  // 从最新的脏日期往前凑,凑到 DERIVE_ASSETS_PER_RUN 张为止(还没有每天摘要的新日子按资产数算)
+  const totals = firstTotals
+  if (!totals) return { days: 0, left: await dirtyLeft(db), notReady: true } // runDerive 会先整库重建,正常到不了这里
+  // 从最新的脏日期往前凑,凑到 perRun 张为止(还没有每天摘要的新日子按资产数算)。全库瞬间数 = 全库总和里"瞬间大小"分布的个数
+  const moments = totals.hist.groups?.n.reduce((a, b) => a + b, 0) ?? 0
+  const perRun = Math.max(DERIVE_ASSETS_MIN, Math.min(DERIVE_ASSETS_PER_RUN, Math.floor(DERIVE_UNIQ_BUDGET / Math.max(1, moments))))
   const cand = (
     await db
       .prepare(`SELECT d.day, COALESCE(s.n, (SELECT COUNT(*) FROM assets a WHERE a.taken_at >= d.day * ${DAY_MS} + ${DAY_START_MS} AND a.taken_at < (d.day + 1) * ${DAY_MS} + ${DAY_START_MS})) AS n
@@ -863,7 +868,7 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
   const days: number[] = []
   let take = 0
   for (const r of cand) {
-    if (days.length && take + r.n > DERIVE_ASSETS_PER_RUN) break
+    if (days.length && take + r.n > perRun) break
     days.push(r.day)
     take += r.n
   }
@@ -972,31 +977,105 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
   return result
 }
 
-/** 整库重建每天摘要(12.1):从现有表算格子、每天的贡献、全库总和,不重算照片分;人脸清晰度分布(People 用)一起重算。
- *  读约 3 万行(全库一遍)、写约(天数 + 2)行。图片向量模型换了、或想重新定格子时手动跑 */
-async function rebuildStats(db: D1Database) {
+// ---------- 整库重建每天摘要(12.1),分几次调用做完 ----------
+// 新装的库、换了图片模型、某个分布比定格子时多了一倍时重建:重新定格子,再算每天的贡献、全库总和、瞬间中心的打包;不重算照片分。
+// 一次调用只做一段(约 REBUILD_PAGE 张照片,块对齐),进度存在 app_state('stats_rebuild')。没做完时派生计算不跑,
+// 派生那一步每隔 DAILY_PACE_S 接着做下一段;最后一段把全库总和、格子一起写进去(和最后一段的每天摘要在同一个事务里)。
+// 开始那一次读抽样定格子:库再大,进 Worker 的也只有约 REBUILD_SAMPLE 行(以前是一次调用读完全库的向量,库大了 CPU 超时)
+const REBUILD_SAMPLE = 20_000
+const REBUILD_PAGE = 2_000
+type RebuildState = {
+  started: number
+  edges: Edges
+  faceSharp: FaceSharpDist
+  /** 下一段从这一块开始;last = 开始时最晚一张照片所在的块(块 = packOf,32 天) */
+  next: number
+  last: number
+  /** 已经做完的那些天的总和 */
+  n: number
+  vsum: number[]
+  hist: DenseHist
+  pages: number
+}
+type RebuildStep = { page: number; days: number; from: number; to: number; done: boolean }
+
+/** 开始重建:读抽样定格子、人脸清晰度分布,记下要走的块范围。不写每天摘要 */
+async function startStatsRebuild(db: D1Database): Promise<RebuildState> {
   const model = CONFIG.ANALYSIS_CLIP_MODEL
-  const [assets, moments, faces] = await Promise.all([
-    db.prepare(REBUILD_ASSETS_SQL).bind(model).all<RebuildAsset>(),
-    db.prepare(REBUILD_MOMENTS_SQL).all<RebuildMoment>(),
-    db.prepare('SELECT sharp FROM faces').all<{ sharp: number | null }>(),
+  const c = (await db
+    .prepare(`SELECT (SELECT COUNT(*) FROM assets) AS a, (SELECT COUNT(*) FROM moments) AS m, (SELECT COUNT(*) FROM faces) AS f,
+      (SELECT MIN(taken_at) FROM assets WHERE archived IN (0, 1)) AS lo, (SELECT MAX(taken_at) FROM assets WHERE archived IN (0, 1)) AS hi`)
+    .first<{ a: number; m: number; f: number; lo: number | null; hi: number | null }>())!
+  const every = (n: number) => Math.max(1, Math.floor(n / REBUILD_SAMPLE))
+  const [assets, moments, faces] = await db.batch([
+    db.prepare(REBUILD_SAMPLE_ASSETS_SQL).bind(model, every(c.a)),
+    db.prepare(REBUILD_SAMPLE_MOMENTS_SQL).bind(every(c.m)),
+    db.prepare(REBUILD_SAMPLE_FACES_SQL).bind(every(c.f)),
   ])
-  const rb = new Rebuild(assets.results, moments.results)
-  for (let last = ''; ; ) {
-    const page = (await db.prepare(REBUILD_CLIP_SQL).bind(model, last, 2000).all<{ id: string; t: number; clip: string }>()).results
-    for (const r of page) {
-      const v = decodeVec(hexToBytes(r.clip))
-      if (v) rb.addVec(r.t, v)
-    }
-    if (page.length < 2000) break
-    last = page[page.length - 1].id
+  const edges = rebuildEdges(assets.results as RebuildAsset[], moments.results as RebuildMoment[])
+  const st: RebuildState = {
+    started: Date.now(),
+    edges,
+    faceSharp: faceSharpDist((faces.results as { sharp: number | null }[]).map((f) => f.sharp)),
+    next: c.lo === null ? 0 : packOf(logicalDay(c.lo)),
+    last: c.hi === null ? -1 : packOf(logicalDay(c.hi)),
+    n: 0,
+    vsum: Array.from({ length: 512 }, () => 0),
+    hist: Object.fromEntries(Object.entries(edges).map(([k, e]) => [k, new Dist(e).toDense()])) as DenseHist,
+    pages: 0,
   }
-  const { edges, days, total } = rb.result()
+  await writeState(db, 'stats_rebuild', st).run()
+  console.log('[每天摘要] 开始重建', { assets: c.a, moments: c.m, faces: c.f, sampled: { assets: assets.results.length, moments: moments.results.length, faces: faces.results.length }, blocks: st.last - st.next + 1 })
+  return st
+}
+
+/** 重建的一段:从 st.next 块往后,凑到约 REBUILD_PAGE 张照片为止(一块不拆开)。这些块里的每天摘要、瞬间中心整个换掉 */
+async function statsRebuildStep(db: D1Database, st: RebuildState): Promise<RebuildStep> {
+  const model = CONFIG.ANALYSIS_CLIP_MODEL
+  const blockStart = (b: number) => b * D.PACK_DAYS * DAY_MS + DAY_START_MS // 这一块第一天的开始(逻辑日从凌晨 4 点算)
+  let to = st.last
+  if (st.next < st.last) {
+    // 第 REBUILD_PAGE 张(只按没归档的数,走索引)落在哪一块:这一段到它前一块为止;一块就超了的,这一块单独一段
+    const nth = await db
+      .prepare('SELECT taken_at AS t FROM assets WHERE archived = 0 AND taken_at >= ?1 ORDER BY taken_at LIMIT 1 OFFSET ?2')
+      .bind(blockStart(st.next), REBUILD_PAGE - 1)
+      .first<{ t: number }>()
+    if (nth) to = Math.min(st.last, Math.max(st.next, packOf(logicalDay(nth.t)) - 1))
+  }
+  const done = to >= st.last
+  const lo = st.next * D.PACK_DAYS
+  const hi = (to + 1) * D.PACK_DAYS - 1
+  const empty = st.next > st.last // 一张照片都没有
+  const [assets, moments] = empty
+    ? [[] as RebuildAsset[], [] as RebuildMoment[]]
+    : await Promise.all([
+        db.prepare(REBUILD_RANGE_ASSETS_SQL).bind(model, blockStart(st.next), blockStart(to + 1)).all<RebuildAsset>().then((r) => r.results),
+        db.prepare(REBUILD_RANGE_MOMENTS_SQL).bind(lo, hi).all<RebuildMoment>().then((r) => r.results),
+      ])
+  const rb = new Rebuild(assets, moments, st.edges)
+  for (const a of assets) {
+    const v = a.clip ? decodeVec(hexToBytes(a.clip)) : null
+    if (v) rb.addVec(a.t, v)
+  }
+  const { days } = rb.result()
+  // 这一段的总和加进去(和以前一次算完的加法顺序一样:天从早到晚)
+  const hist = Object.fromEntries(Object.entries(st.edges).map(([k, e]) => [k, new Dist(e, st.hist[k as keyof DenseHist])])) as Record<keyof DenseHist, Dist>
+  for (const d of days) {
+    st.n += d.n
+    for (let i = 0; i < 512; i++) st.vsum[i] += d.vsum[i]
+  }
+  for (const k of Object.keys(hist) as (keyof DenseHist)[]) for (const d of days) hist[k].addSparse(d.hist[k])
+  st.hist = Object.fromEntries(Object.entries(hist).map(([k, d]) => [k, d.toDense()])) as DenseHist
+  st.pages++
   const now = Date.now()
-  const stmts: D1PreparedStatement[] = [db.prepare('DELETE FROM day_stats'), db.prepare('DELETE FROM moment_packs')]
+  const stmts: D1PreparedStatement[] = []
+  if (st.pages === 1) stmts.push(db.prepare('DELETE FROM day_stats WHERE day < ?1').bind(lo), db.prepare('DELETE FROM moment_packs WHERE block < ?1').bind(st.next))
+  if (empty) stmts.push(db.prepare('DELETE FROM day_stats'), db.prepare('DELETE FROM moment_packs'))
+  else stmts.push(db.prepare('DELETE FROM day_stats WHERE day BETWEEN ?1 AND ?2').bind(lo, hi), db.prepare('DELETE FROM moment_packs WHERE block BETWEEN ?1 AND ?2').bind(st.next, to))
+  if (done && !empty) stmts.push(db.prepare('DELETE FROM day_stats WHERE day > ?1').bind(hi), db.prepare('DELETE FROM moment_packs WHERE block > ?1').bind(to))
   // 瞬间中心按块打包(12.1 第 2 条)
   const byBlock = new Map<number, { id: string; day: number; centroid: Uint8Array | null }[]>()
-  for (const m of moments.results) {
+  for (const m of moments) {
     const b = packOf(m.day)
     byBlock.set(b, [...(byBlock.get(b) ?? []), { id: m.id, day: m.day, centroid: m.centroid ? hexToBytes(m.centroid) : null }])
   }
@@ -1011,32 +1090,39 @@ async function rebuildStats(db: D1Database) {
         .prepare(`INSERT INTO day_stats (day, n, vsum, hist, updated_at) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), unhex(json_extract(value, '$[2]')), json_extract(value, '$[3]'), ?2 FROM json_each(?1)`)
         .bind(JSON.stringify(items.slice(i, i + 20)), now),
     )
-  stmts.push(
-    db
-      .prepare(`INSERT INTO stat_totals (k, model, n, vsum, hist, updated_at) VALUES ('all', ?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(k) DO UPDATE SET model = excluded.model, n = excluded.n, vsum = excluded.vsum, hist = excluded.hist, updated_at = excluded.updated_at`)
-      .bind(model, total.n, bytesOf(total.vsum), JSON.stringify(total.hist), now),
-    writeState(db, 'derive_edges', edges),
-    writeState(db, 'derive_edges_n', Object.fromEntries(Object.entries(total.hist).map(([k, d]) => [k, d.n.reduce((a, b) => a + b, 0)]))),
-    writeState(db, 'face_sharp', faceSharpDist(faces.results.map((f) => f.sharp))),
-  )
+  if (done) {
+    stmts.push(
+      db
+        .prepare(`INSERT INTO stat_totals (k, model, n, vsum, hist, updated_at) VALUES ('all', ?1, ?2, ?3, ?4, ?5)
+          ON CONFLICT(k) DO UPDATE SET model = excluded.model, n = excluded.n, vsum = excluded.vsum, hist = excluded.hist, updated_at = excluded.updated_at`)
+        .bind(model, st.n, bytesOf(Float64Array.from(st.vsum)), JSON.stringify(st.hist), now),
+      writeState(db, 'derive_edges', st.edges),
+      writeState(db, 'derive_edges_n', Object.fromEntries(Object.entries(st.hist).map(([k, d]) => [k, d.n.reduce((a, b) => a + b, 0)]))),
+      writeState(db, 'face_sharp', st.faceSharp),
+      db.prepare("DELETE FROM app_state WHERE key = 'stats_rebuild'"),
+    )
+  } else stmts.push(writeState(db, 'stats_rebuild', { ...st, next: to + 1 }))
   await db.batch(stmts)
-  return { days: days.length, blocks: byBlock.size, analyzed: total.n, assets: assets.results.length, moments: moments.results.length, faces: faces.results.length }
+  const step: RebuildStep = { page: st.pages, days: days.length, from: lo, to: hi, done }
+  console.log('[每天摘要] 重建', done ? { ...step, analyzed: st.n, ms: now - st.started } : step)
+  return step
 }
 
-/** 格子是回填时按当时的数据定的:哪个分布的值比那时多了一倍(且 ≥ 200 个),整库重建一次重新定格子。
+/** 格子是重建时按当时的数据定的:哪个分布的值比那时多了一倍(且 ≥ 200 个),就开始整库重建一次重新定格子(返回 true,派生那一步接着做)。
  *  每次翻倍才读一遍全库,摊到每张照片上是常数(12.1 第 1 条);第一次装、换模型后从空库长起来也不会一直用着空库的格子 */
-async function refreezeIfGrown(db: D1Database) {
+async function refreezeIfGrown(db: D1Database): Promise<boolean> {
   const [n0, row] = await Promise.all([readState<Record<string, number>>(db, 'derive_edges_n'), db.prepare("SELECT hist FROM stat_totals WHERE k = 'all'").first<{ hist: string }>()])
-  if (!row) return
+  if (!row) return false
   const hist = JSON.parse(row.hist) as DenseHist
   const grown = Object.entries(hist).filter(([k, d]) => {
     const n = d.n.reduce((a, b) => a + b, 0)
     return n >= 200 && n >= 2 * (n0?.[k] ?? 0)
   })
-  if (!grown.length || !(await deriveLock(db, true))) return
+  if (!grown.length || !(await deriveLock(db, true))) return false
   try {
-    console.log('[每天摘要] 重新定格子', grown.map(([k]) => k), await rebuildStats(db))
+    console.log('[每天摘要] 重新定格子', grown.map(([k]) => k))
+    if (!(await readState(db, 'stats_rebuild'))) await startStatsRebuild(db)
+    return true
   } finally {
     await deriveLock(db, false)
   }
@@ -1044,13 +1130,19 @@ async function refreezeIfGrown(db: D1Database) {
 
 app.post('/api/admin/stats/rebuild', async (c) => {
   const db = c.env.photogallery_d1
-  if (!(await deriveLock(db, true))) return c.json({ success: false, error: '派生计算正在跑,稍后再试' }, 409)
   try {
-    return c.json({ success: true, ...(await rebuildStats(db)) })
+    if (!(await readState(db, 'stats_rebuild'))) {
+      if (!(await deriveLock(db, true))) return c.json({ success: false, error: '派生计算正在跑,稍后再试' }, 409)
+      try {
+        await startStatsRebuild(db)
+      } finally {
+        await deriveLock(db, false)
+      }
+    }
+    await runDailyStep(c.env, { type: 'daily', step: 'derive' }) // 做第一段;后面的派生那一步隔 DAILY_PACE_S 接着做,做完照常往下走
+    return c.json({ success: true, ...(await readState<object>(db, 'daily_derive')) })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
-  } finally {
-    await deriveLock(db, false)
   }
 })
 
@@ -1095,9 +1187,10 @@ async function dailyStep(env: Bindings, msg: DailyMsg): Promise<{ result: object
       await settlePeople(db)
       const r = await runDerive(env)
       if (r.busy) return { result: r, next: null, again: 60 } // 另一个正在跑:一分钟后再看一眼
-      if (r.budget || r.notReady) return { result: r, next: null } // 今天的写入预算用完了 / 还没回填每天摘要:等明天的 cron(12.1)
+      if (r.rebuilding) return { result: r, next: null, again: DAILY_PACE_S } // 整库重建每天摘要做了一段,接着做(做完再派生)
+      if (r.budget || r.notReady) return { result: r, next: null } // 今天的写入预算用完了:等明天的 cron(12.1)
       if (r.left > 0) return { result: r, next: null, again: DAILY_PACE_S }
-      await refreezeIfGrown(db)
+      if (await refreezeIfGrown(db)) return { result: r, next: null, again: DAILY_PACE_S } // 分布长了一倍:重建一遍再往下走
       return { result: r, next: 'people' }
     }
     case 'people': {
@@ -1238,18 +1331,20 @@ const memoryCity = (s: string | null) => {
 const BY_DAYS = 'd.day IN (SELECT value FROM json_each(?2))'
 const BY_PERSON = 'd.asset_id IN (SELECT asset_id FROM faces WHERE person_id = ?2)'
 const BY_IDS = 'd.asset_id IN (SELECT value FROM json_each(?2))'
-/** 读参与的照片(每个重复组的代表),带上每张照片里有谁、脸多大、最像的主题 */
+/** 读参与的照片(每个重复组的代表),带上每张照片里有谁、脸多大、最像的主题。
+ *  eligible / is_rep 前面的 + 让 SQLite 不走 (eligible, is_rep, photo_score) 索引:那样会把全库参与的照片扫一遍再按 cond 筛;
+ *  要先按 cond(天、人、id)走它自己的索引,读量只是这些照片 */
 async function loadMemoryPhotos(db: D1Database, cond: string, arg: string | number, nThemes: number): Promise<SPhoto[]> {
   const [rows, faces] = await db.batch([
     db
       .prepare(`SELECT d.asset_id AS id, a.taken_at AS at, d.day, d.moment_id AS moment, d.photo_score AS score, a.kind = 'video' AS video,
           COALESCE(a.location, d.place_inferred) AS loc, x.face_count AS faces, hex(d.theme_sims) AS sims
         FROM asset_derived d CROSS JOIN assets a ON a.id = d.asset_id CROSS JOIN asset_analysis x ON x.asset_id = d.asset_id
-        WHERE d.eligible = 1 AND d.is_rep = 1 AND d.photo_score IS NOT NULL AND x.clip_model = ?1 AND a.archived = 0 AND ${cond}`)
+        WHERE +d.eligible = 1 AND +d.is_rep = 1 AND d.photo_score IS NOT NULL AND x.clip_model = ?1 AND a.archived = 0 AND ${cond}`)
       .bind(CONFIG.ANALYSIS_CLIP_MODEL, arg),
     db
       .prepare(`SELECT f.asset_id AS a, f.person_id AS p, f.w * f.h AS area FROM faces f
-        WHERE ?1 IS NOT NULL AND f.person_id IS NOT NULL AND f.asset_id IN (SELECT d.asset_id FROM asset_derived d WHERE d.eligible = 1 AND d.is_rep = 1 AND ${cond})`)
+        WHERE ?1 IS NOT NULL AND f.person_id IS NOT NULL AND f.asset_id IN (SELECT d.asset_id FROM asset_derived d WHERE +d.eligible = 1 AND +d.is_rep = 1 AND ${cond})`)
       .bind(CONFIG.ANALYSIS_CLIP_MODEL, arg),
   ])
   const areas = new Map<string, Map<number, number>>()
@@ -1794,21 +1889,34 @@ async function runTrips(env: Bindings, full = false) {
 
 /** People 只用这些照片里的脸:截图、文档、录屏里的(聊天头像、画像、证件)不算(6.1) */
 const PEOPLE_PHOTO = `(a.category IS NULL OR a.category NOT IN (${EXCLUDED.map((x) => `'${x}'`).join(', ')}))`
+const FACE_DAY = `COALESCE(d.day, (a.taken_at - ${DAY_START_MS}) / ${DAY_MS})`
+const FACE_OWN = `json_extract(a.meta, '$.make') IS NOT NULL`
 const FACE_COLS = `f.id, f.asset_id AS asset, hex(f.emb) AS emb, f.person_id AS person, f.src, f.det, f.px, f.yaw, f.sharp, f.suggest_id AS suggest,
-    COALESCE(d.day, (a.taken_at - ${DAY_START_MS}) / ${DAY_MS}) AS day, COALESCE(d.group_id, a.id) AS grp, a.selfie, json_extract(a.meta, '$.make') IS NOT NULL AS own`
+    ${FACE_DAY} AS day, COALESCE(d.group_id, a.id) AS grp, a.selfie, ${FACE_OWN} AS own`
 /** 还没分配过的新脸(归档、非 People 照片里的也读出来,只标 seen);?1 = 一次最多几张 */
 const NEW_FACES_SQL = `SELECT ${FACE_COLS}, (a.archived = 0 AND ${PEOPLE_PHOTO}) AS ok
   FROM faces f INDEXED BY idx_faces_unseen CROSS JOIN assets a ON a.id = f.asset_id LEFT JOIN asset_derived d ON d.asset_id = a.id WHERE f.seen = 0 LIMIT ?1`
-/** 聚类池:最近的 ?1 张没归属的脸(沿拍摄时间索引从新往旧走,只读到够数为止;最多往回走到最新照片之前两年) */
-const POOL_SQL = `SELECT ${FACE_COLS}, 1 AS ok
+/** 聚类池:(?2, ?3) = (拍摄时间, 照片 id) 这张之后(更早)的 ?1 张没归属的脸,不给就从最新的开始。沿拍摄时间索引从新往旧走,
+ *  只读到够数为止;最多往回走到最新照片之前两年 */
+const POOL_SQL = `SELECT ${FACE_COLS}, 1 AS ok, a.taken_at AS t
   FROM assets a CROSS JOIN faces f ON f.asset_id = a.id LEFT JOIN asset_derived d ON d.asset_id = a.id
   WHERE a.archived = 0 AND a.taken_at >= (SELECT MAX(taken_at) FROM assets WHERE archived = 0) - ${2 * 365} * ${DAY_MS} AND ${PEOPLE_PHOTO} AND f.person_id IS NULL
-  ORDER BY a.taken_at DESC LIMIT ?1`
-/** 这些人的全部脸(重算范例、统计用) */
-const PERSON_FACES_SQL = `SELECT ${FACE_COLS}, 1 AS ok
-  FROM faces f CROSS JOIN assets a ON a.id = f.asset_id LEFT JOIN asset_derived d ON d.asset_id = a.id
-  WHERE f.person_id IN (SELECT value FROM json_each(?1)) AND a.archived = 0 AND ${PEOPLE_PHOTO}`
+    AND (?2 IS NULL OR a.taken_at < ?2 OR (a.taken_at = ?2 AND a.id > ?3))
+  ORDER BY a.taken_at DESC, a.id LIMIT ?1`
+type PoolCursor = { t: number; id: string }
+/** 这些人的脸(?1 = 人的 id 列表;向量完好的、没归档的 People 照片里的):统计在 SQL 里数,挑范例只读轻量列,挑中的再读向量。
+ *  一个人有几万张脸也不用把向量全读进 Worker */
+const PERSON_FACES_FROM = `FROM faces f CROSS JOIN assets a ON a.id = f.asset_id LEFT JOIN asset_derived d ON d.asset_id = a.id
+  WHERE f.person_id IN (SELECT value FROM json_each(?1)) AND length(f.emb) = 516 AND a.archived = 0 AND ${PEOPLE_PHOTO}`
+/** ?2 = 从哪天起算"最近" */
+const PERSON_STATS_SQL = `SELECT f.person_id AS person, COUNT(DISTINCT COALESCE(d.group_id, a.id)) AS groups, COUNT(DISTINCT ${FACE_DAY}) AS days,
+    COUNT(DISTINCT CASE WHEN ${FACE_OWN} THEN ${FACE_DAY} END) AS own_days, MAX(${FACE_DAY}) AS last_day,
+    COUNT(DISTINCT CASE WHEN ${FACE_DAY} > ?2 THEN ${FACE_DAY} END) AS recent_days, COUNT(DISTINCT f.asset_id) AS photos
+  ${PERSON_FACES_FROM} GROUP BY f.person_id`
+const PERSON_LIGHT_SQL = `SELECT f.id, f.person_id AS person, f.src, f.det, f.px, f.sharp, ${FACE_DAY} AS day ${PERSON_FACES_FROM}`
 const NEW_FACES_PER_RUN = 600
+/** 一次人物任务分配脸最多算这么多次点积(脸数 × assignCost(人数)):人多了就少读几张新脸、聚类池也小一点,多跑几次 */
+const PEOPLE_DOT_BUDGET = 100_000
 type FaceRow = { id: number; asset: string; emb: string; person: number | null; src: string; det: number; px: number; yaw: number | null; sharp: number | null; suggest: number | null; day: number; grp: string; selfie: number; own: number; ok: number }
 const toPFace = (r: FaceRow): PFace | null => {
   const vec = decodeVec(hexToBytes(r.emb))
@@ -1871,20 +1979,36 @@ async function refreshPeople(db: D1Database, q: FaceSharp, today: number, only?:
   const removed: number[] = []
   for (let i = 0; i < ids.length; i += 20) {
     const chunk = JSON.stringify(ids.slice(i, i + 20))
-    const [meta, rows] = await Promise.all([
+    const [meta, statRows, lightRows] = await Promise.all([
       db.prepare('SELECT id, name, cover_face_id, cover_user FROM people WHERE id IN (SELECT value FROM json_each(?1))').bind(chunk).all<{ id: number; name: string | null; cover_face_id: number | null; cover_user: number }>(),
-      db.prepare(PERSON_FACES_SQL).bind(chunk).all<FaceRow>(),
+      db.prepare(PERSON_STATS_SQL).bind(chunk, today - PEOPLE.RECENT_DAYS).all<{ person: number; groups: number; days: number; own_days: number; last_day: number; recent_days: number; photos: number }>(),
+      db.prepare(PERSON_LIGHT_SQL).bind(chunk).all<LightFace & { person: number }>(),
     ])
-    const byPerson = new Map<number, PFace[]>()
-    for (const r of rows.results) {
-      const f = toPFace(r)
-      if (f && f.person != null) byPerson.set(f.person, [...(byPerson.get(f.person) ?? []), f])
+    const stats = new Map(statRows.results.map((r) => [r.person, r]))
+    const byPerson = new Map<number, LightFace[]>()
+    for (const f of lightRows.results) {
+      const l = byPerson.get(f.person)
+      if (l) l.push(f)
+      else byPerson.set(f.person, [f])
+    }
+    const picks = new Map(meta.results.flatMap((m) => (byPerson.has(m.id) ? [[m.id, personPicks(byPerson.get(m.id)!, q, m.cover_face_id, !!m.cover_user)] as const] : [])))
+    byPerson.clear()
+    // 只读挑中的范例的向量
+    const exIds = [...picks.values()].flatMap((p) => p.exemplars.map((f) => f.id))
+    const vecs = new Map<number, Float32Array>()
+    for (let j = 0; j < exIds.length; j += 200) {
+      const rows = await db.prepare('SELECT id, hex(emb) AS emb FROM faces WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(exIds.slice(j, j + 200))).all<{ id: number; emb: string }>()
+      for (const r of rows.results) {
+        const v = decodeVec(hexToBytes(r.emb))
+        if (v) vecs.set(r.id, v)
+      }
     }
     const now = Date.now()
     const stmts: D1PreparedStatement[] = []
     for (const m of meta.results) {
-      const fs = byPerson.get(m.id) ?? []
-      if (!fs.length) {
+      const st = stats.get(m.id)
+      const pk = picks.get(m.id)
+      if (!st || !pk) {
         if (!m.name) removed.push(m.id)
         stmts.push(
           db
@@ -1893,12 +2017,12 @@ async function refreshPeople(db: D1Database, q: FaceSharp, today: number, only?:
         )
         continue
       }
-      const p = personStats(fs, q, m.cover_face_id, !!m.cover_user, today)
+      const ex = pk.exemplars.flatMap((f) => vecs.get(f.id) ?? [])
       stmts.push(
         db
           .prepare(`UPDATE people SET exemplars = ?2, group_count = ?3, day_count = ?4, own_days = ?5, last_day = ?6, recent_days = ?7, photo_count = ?8, cover_face_id = ?9,
               stats_day = ?10, dirty = 0, updated_at = ?11 WHERE id = ?1`)
-          .bind(m.id, packVecs(p.exemplars), p.groups, p.days, p.ownDays, p.lastDay, p.recentDays, p.photos, p.cover, today, now),
+          .bind(m.id, packVecs(ex), st.groups, st.days, st.own_days, st.last_day, st.recent_days, st.photos, pk.cover, today, now),
       )
       refreshed++
     }
@@ -1955,7 +2079,7 @@ async function rankAll(db: D1Database) {
 }
 
 /**
- * People 任务(6.9、12.1 第 5 条),接在派生计算之后。增量:新脸每次都分配;每天第一次(或 force)再拿最近 3000 张没归属的脸重试、聚类。
+ * People 任务(6.9、12.1 第 5 条),接在派生计算之后。增量:新脸每次都分配;每天第一次(或 force)再拿聚类池(最近 500 张没归属的 + 更早轮到的 500 张)重试、聚类。
  * 然后重算标脏的人、所有人的排名。脸的归属变了会由触发器把那几天记进 derive_dirty
  */
 async function runPeople(env: Bindings, force = false) {
@@ -1963,10 +2087,23 @@ async function runPeople(env: Bindings, force = false) {
   const today = todayDay()
   const last = await readState<number>(db, 'people_day')
   const full = force || last !== today
-  const [newRows, poolRows, peopleRows, pairRows] = await Promise.all([
-    db.prepare(NEW_FACES_SQL).bind(NEW_FACES_PER_RUN).all<FaceRow>(),
-    full ? db.prepare(POOL_SQL).bind(PEOPLE.POOL).all<FaceRow>() : Promise.resolve({ results: [] as FaceRow[] }),
-    db.prepare("SELECT id, name, exemplars, dirty FROM people WHERE kind = 'person'").all<{ id: number; name: string | null; exemplars: ArrayBuffer | number[] | null; dirty: number }>(),
+  const peopleRows = await db.prepare("SELECT id, name, exemplars, dirty FROM people WHERE kind = 'person'").all<{ id: number; name: string | null; exemplars: ArrayBuffer | number[] | null; dirty: number }>()
+  // 这次读几张脸:按人数估的计算量定(人少时就是 600 张新脸、聚类池 500 + 500)
+  const faceBudget = Math.floor(PEOPLE_DOT_BUDGET / Math.max(1, assignCost(peopleRows.results.filter((p) => p.exemplars).length)))
+  const newLimit = Math.max(50, Math.min(NEW_FACES_PER_RUN, faceBudget))
+  const half = (n: number) => Math.max(100, Math.min(n, Math.floor(faceBudget / 2)))
+  const poolRecent = half(PEOPLE.POOL_RECENT), poolSlice = half(PEOPLE.POOL_SLICE)
+  // 聚类池:最近的 poolRecent 张 + 从上次停下的地方再往前 poolSlice 张(走到头了下次从"最近的"后面重新开始)
+  const noPool = { results: [] as (FaceRow & { t: number })[] }
+  const [recentRows, cursor] = full ? await Promise.all([db.prepare(POOL_SQL).bind(poolRecent, null, null).all<FaceRow & { t: number }>(), readState<PoolCursor>(db, 'people_pool')]) : [noPool, null]
+  const tail = (rs: (FaceRow & { t: number })[]): PoolCursor | null => (rs.length ? { t: rs[rs.length - 1].t, id: rs[rs.length - 1].asset } : null)
+  const edge = recentRows.results.length >= poolRecent ? tail(recentRows.results) : null
+  const from = edge && cursor && (cursor.t < edge.t || (cursor.t === edge.t && cursor.id > edge.id)) ? cursor : edge
+  const sliceRows = from ? await db.prepare(POOL_SQL).bind(poolSlice, from.t, from.id).all<FaceRow & { t: number }>() : noPool
+  const nextCursor = sliceRows.results.length >= poolSlice ? tail(sliceRows.results) : null
+  const poolRows = { results: [...recentRows.results, ...sliceRows.results], meta: { rows_read: ((recentRows as { meta?: { rows_read?: number } }).meta?.rows_read ?? 0) + ((sliceRows as { meta?: { rows_read?: number } }).meta?.rows_read ?? 0) } }
+  const [newRows, pairRows] = await Promise.all([
+    db.prepare(NEW_FACES_SQL).bind(newLimit).all<FaceRow>(),
     db.prepare('SELECT a, b FROM person_pairs WHERE answer IS NOT NULL').all<{ a: number; b: number }>(),
   ])
   const seen = newRows.results.map((r) => r.id)
@@ -2015,16 +2152,17 @@ async function runPeople(env: Bindings, force = false) {
     for (const m of r.merged) stmts.push(...mergeStmts(db, m.from, m.into))
   }
   for (let i = 0; i < seen.length; i += 2000) stmts.push(db.prepare('UPDATE faces SET seen = 1 WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(seen.slice(i, i + 2000))))
-  if (full) stmts.push(writeState(db, 'people_day', today))
+  if (full) stmts.push(writeState(db, 'people_day', today), writeState(db, 'people_pool', nextCursor))
   if (stmts.length) await db.batch(stmts)
   const refreshed = await refreshPeople(db, q, today)
   const ranked = await rankAll(db)
   const before = new Map(faces.map((f) => [f.id, f.person]))
   const result = {
     full,
+    pool: full ? { recent: recentRows.results.length, older: sliceRows.results.length, wrapped: !nextCursor } : undefined,
     read: [newRows, poolRows, peopleRows].reduce((x, y) => x + ((y as { meta?: { rows_read?: number } }).meta?.rows_read ?? 0), 0),
     faces: faces.length,
-    changed: r.faces.filter((f) => before.get(f.id) !== f.person).length + r.merged.length + (newRows.results.length >= NEW_FACES_PER_RUN ? 1 : 0), // 新脸没读完:再来一轮
+    changed: r.faces.filter((f) => before.get(f.id) !== f.person).length + r.merged.length + (newRows.results.length >= newLimit ? 1 : 0), // 新脸没读完:再来一轮
     created: r.created.length,
     merged: r.merged.length,
     suggest: r.faces.filter((f) => f.suggest != null).length,
@@ -2699,7 +2837,8 @@ app.get('/api/categories', async (c) => {
     const archived = c.req.query('archived') === '1' ? '' : 'AND archived = 0'
     const [cats, todo] = await db.batch([
       db.prepare(`SELECT category AS name, COUNT(*) AS count FROM assets WHERE category IS NOT NULL ${archived} GROUP BY category`),
-      db.prepare(`SELECT COUNT(*) AS n FROM assets WHERE ${NEEDS_TAG} ${archived}`),
+      // 待打标签的 = tag 任务(触发器维护,和 NEEDS_TAG 同一口径):只读待办的几行,不用扫全库
+      db.prepare(`SELECT COUNT(*) AS n FROM tasks t CROSS JOIN assets a ON a.id = t.target WHERE t.type = 'tag' ${archived.replace('archived', 'a.archived')}`),
     ])
     const count = new Map((cats.results as { name: string; count: number }[]).map((r) => [r.name, r.count]))
     c.header('Cache-Control', 'private, max-age=60')
@@ -5165,7 +5304,7 @@ app.get('/api/admin/status', async (c) => {
     if (type && type !== 'ingest' && type !== 'tag' && type !== 'geo' && type !== 'daily') return c.json({ success: false, error: 'type 只能是 ingest、tag、geo 或 daily' }, 400)
     const [kinds, tagTodo, geoTodo, located, failTypes, gaveUp, items, lastRun, dailyRows] = await db.batch([
       db.prepare('SELECT kind AS k, COUNT(*) AS n FROM assets GROUP BY kind'),
-      db.prepare(`SELECT COUNT(*) AS n FROM assets WHERE ${NEEDS_TAG}`),
+      db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE type = 'tag'"), // tag 任务由触发器维护,和 NEEDS_TAG 同一口径
       db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE type = 'geo'"),
       db.prepare("SELECT COUNT(*) AS n FROM assets WHERE location IS NOT NULL AND location != '{}'"),
       db.prepare('SELECT type AS k, COUNT(*) AS n FROM failed_jobs GROUP BY type'),

@@ -1,6 +1,6 @@
 // People(README「算法」)。纯计算,不碰 D1。增量:
-// - assignAndCluster:一批脸(新脸;每天第一次再加上最近 3000 张没归属的)分给已有的人(用存着的范例),剩下的聚类建新的人,未命名的人两两合并(至少一个这次变了);
-// - personStats:标脏的人读回自己的全部脸,重算范例、封面、统计;
+// - assignAndCluster:一批脸(新脸;每天第一次再加上聚类池:最近 500 张没归属的 + 更早轮到的 500 张)分给已有的人(用存着的范例),剩下的聚类建新的人,未命名的人两两合并(至少一个这次变了);
+// - personPicks:标脏的人按自己的脸(轻量列)重挑范例、封面(统计在 SQL 里数,见 index.ts refreshPeople);
 // - rankPeople:所有人的排名和前 10 名关键人物(只用 people 表里存的统计)。
 import { dot, percentiler } from './derive'
 
@@ -16,6 +16,11 @@ export const P = {
   // 6.3 分配
   ASSIGN: 0.4,
   ASSIGN_MARGIN: 0.06,
+  /** 分配时先和每个人的范例平均向量比一次(= 和他全部范例的平均相似度),只有到这个数的、或者最像的前 ASSIGN_TOP 个人,
+   *  才逐张比范例(TOP_K 平均)。线上数据里逐张比 ≥ 0.30(够得上建议)的,平均相似度最低 0.11;不相干的中位数 0.04;
+   *  拿 200 个由相近的脸拼成的人试,0.06 时分配和建议和全比完全一样(0.08 会漏 4 个建议)。人不超过 ASSIGN_TOP 个时和以前一样全比 */
+  ASSIGN_PREFILTER: 0.06,
+  ASSIGN_TOP: 8,
   SUGGEST: 0.3,
   // 6.4 聚类
   CLUSTER: 0.42,
@@ -26,8 +31,10 @@ export const P = {
   SHOW_OWN_DAYS: 2,
   /** 6.4 第 5 步:没命名的人,范例两两平均相似度到这个数才显示(和合并同一个数) */
   COHERE: 0.36,
-  /** 12.1 第 5 条:聚类池只取最近这么多张没归属的脸(相似度矩阵 n² × 4 字节 ≈ 36MB) */
-  POOL: 3000,
+  /** 聚类池(每天一次):最近这么多张没归属的脸 + 更早的一段(POOL_SLICE 张,每天往前挪一段,两年内转一圈)。
+   *  计算量跟池子大小的平方走,免费版一次调用的 CPU 只够一千张左右;更早的脸几天轮一遍 */
+  POOL_RECENT: 500,
+  POOL_SLICE: 500,
   /** 统计超过这么多天、近 90 天里出现过的人,也重算一次("近 90 天"项跟着时间走) */
   STATS_MAX_AGE: 7,
   // 6.6
@@ -174,14 +181,15 @@ function averageLinkage(vecs: Float32Array[], cut: number, apart?: (i: number, j
 /** 人脸清晰度的分布(全部脸,回填时定好,见 stats.ts faceSharpDist):质量分和入簇门槛用 */
 export type FaceSharp = { pct: (x: number) => number; min: number }
 
-const quality = (q: FaceSharp) => (f: PFace) => f.det * q.pct(f.sharp ?? NaN) * Math.min(1, f.px / 80)
+type QFace = Pick<PFace, 'det' | 'sharp' | 'px'>
+const quality = (q: FaceSharp) => (f: QFace) => f.det * q.pct(f.sharp ?? NaN) * Math.min(1, f.px / 80)
 export const canFound = (q: FaceSharp) => (f: PFace) => f.det >= P.NEW_DET && f.px >= P.NEW_PX && Math.abs(f.yaw ?? 0) <= P.NEW_YAW && (f.sharp ?? -Infinity) >= q.min
 
 /** 范例:你确认过的优先,其余按质量;尽量分散在不同的天(6.2) */
-export function pickExemplars(fs: PFace[], q: FaceSharp): PFace[] {
+export function pickExemplars<T extends QFace & Pick<PFace, 'src' | 'day'>>(fs: T[], q: FaceSharp): T[] {
   const qual = quality(q)
   const sorted = [...fs].sort((a, b) => (a.src === 'user' ? 0 : 1) - (b.src === 'user' ? 0 : 1) || qual(b) - qual(a))
-  const out: PFace[] = []
+  const out: T[] = []
   const usedDays = new Set<number>()
   for (const f of sorted) {
     if (out.length >= P.EXEMPLARS) break
@@ -197,6 +205,9 @@ export function pickExemplars(fs: PFace[], q: FaceSharp): PFace[] {
   return out
 }
 
+/** 分配一张脸大约要算几次点积(有 n 个人有范例;超过 ASSIGN_TOP 个人时按约 4 成过筛估):一次调用读多少张脸按它定 */
+export const assignCost = (n: number) => (n <= P.ASSIGN_TOP ? 20 * n : n + 20 * (P.ASSIGN_TOP + 0.4 * (n - P.ASSIGN_TOP)))
+
 /** 一个人(已经存着范例) */
 export type PersonEx = { id: number; name: string | null; exemplars: Float32Array[] }
 
@@ -210,7 +221,7 @@ export type AssignResult = {
 }
 
 /**
- * faces:这次要处理的脸(新脸,和每天第一次的最近 3000 张没归属的);people:所有人和存着的范例。
+ * faces:这次要处理的脸(新脸,和每天第一次的聚类池);people:所有人和存着的范例。
  * cluster = true 时没归属、能新建的脸聚类建新的人(每天最多一次)。touched:这次以外范例变过的人(合并检查也看他们)
  */
 /**
@@ -251,6 +262,23 @@ export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Se
    * 其余的脸只能分给照片里还没有的人,而且要比所有别的人(包括已经满了的)都像出一截(margin),否则不分
    * (我弟和我长得像:我那张先分给"我",我弟那张最像的还是"我",别人都不够格,就保持没归属,等你起名)
    */
+  const cens = new Map<number, { ex: Float32Array[]; c: Float32Array }>()
+  const cenOf = (p: number, e: Float32Array[]) => {
+    const hit = cens.get(p)
+    if (hit?.ex === e) return hit.c
+    const c = new Float32Array(e[0].length)
+    for (const v of e) for (let i = 0; i < c.length; i++) c[i] += v[i] / e.length
+    cens.set(p, { ex: e, c })
+    return c
+  }
+  /** 这张脸要逐张比范例的人(先用平均向量筛,见 P.ASSIGN_PREFILTER) */
+  const candidates = (f: PFace, ids: number[]) => {
+    const xs = ids.filter((p) => ex.get(p)?.length && !rejects.has(`${f.id}:${p}`))
+    if (xs.length <= P.ASSIGN_TOP) return xs
+    const avg = xs.map((p) => dot(f.vec, cenOf(p, ex.get(p)!)))
+    const top = [...avg].sort((a, b) => b - a)[P.ASSIGN_TOP - 1]
+    return xs.filter((_, i) => avg[i] >= top || avg[i] >= P.ASSIGN_PREFILTER) // 保持原来的顺序:相似度一样时挑谁和以前一样
+  }
   const assign = (ids: number[], onlyBetter: boolean) => {
     for (const [asset, group] of byAsset) {
       let left = group.filter((f) => person.get(f.id) == null)
@@ -258,11 +286,7 @@ export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Se
       const sims = new Map<number, [number, number][]>() // 脸 → [人, 相似度],从高到低
       for (const f of left) {
         const xs: [number, number][] = []
-        for (const p of ids) {
-          const e = ex.get(p)
-          if (!e?.length || rejects.has(`${f.id}:${p}`)) continue
-          xs.push([p, simTo(f.vec, e)])
-        }
+        for (const p of candidates(f, ids)) xs.push([p, simTo(f.vec, ex.get(p)!)])
         sims.set(f.id, xs.sort((x, y) => y[1] - x[1]))
       }
       const best = (f: PFace) => {
@@ -393,32 +417,14 @@ export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Se
   return { faces: changedFaces, created: created.filter((c) => !gone.has(c.id)), merged: mergedOut.filter((m) => !createdIds.has(m.from)) }
 }
 
-export type PersonStats = {
-  exemplars: Float32Array[]
-  groups: number
-  days: number
-  ownDays: number
-  lastDay: number
-  recentDays: number
-  photos: number
-  cover: number
-}
+/** 一个人的脸的轻量信息(不带向量):挑范例、封面只用这些,挑中的再去读向量 */
+export type LightFace = Pick<PFace, 'id' | 'src' | 'det' | 'px' | 'sharp' | 'day'>
 
-/** 一个人的全部(未归档、People 照片里的)脸 → 范例、统计、封面(你选的封面还在就不换,否则范例里最大最清楚的那张) */
-export function personStats(fs: PFace[], q: FaceSharp, cover: number | null, coverUser: boolean, today: number): PersonStats {
+/** 范例(最多 P.EXEMPLARS 张)和封面:你指定过、还在这个人里的封面不动,否则用范例里最大最清楚的那张 */
+export function personPicks(fs: LightFace[], q: FaceSharp, cover: number | null, coverUser: boolean): { exemplars: LightFace[]; cover: number } {
   const ex = pickExemplars(fs, q)
-  const days = new Set(fs.map((f) => f.day))
   const best = [...ex].sort((a, b) => b.px * q.pct(b.sharp ?? NaN) - a.px * q.pct(a.sharp ?? NaN))[0]
-  return {
-    exemplars: ex.map((f) => f.vec),
-    groups: new Set(fs.map((f) => f.group)).size,
-    days: days.size,
-    ownDays: new Set(fs.filter((f) => f.own).map((f) => f.day)).size,
-    lastDay: Math.max(...days),
-    recentDays: [...days].filter((d) => d > today - P.RECENT_DAYS).length,
-    photos: new Set(fs.map((f) => f.asset)).size,
-    cover: coverUser && cover != null && fs.some((f) => f.id === cover) ? cover : best.id,
-  }
+  return { exemplars: ex, cover: coverUser && cover != null && fs.some((f) => f.id === cover) ? cover : best.id }
 }
 
 export type RankIn = { id: number; name: string | null; isMe: boolean; visibility: string; kept?: boolean; days: number; recentDays: number; groups: number; ownDays: number; exemplars: Float32Array[] }

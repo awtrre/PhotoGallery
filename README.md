@@ -6,7 +6,7 @@ A private photo library that runs on Cloudflare's free plan, modeled on the iPho
 
 - **Library**: browse by day, month and year with pinch-to-zoom grids; the viewer handles Live Photos, video, maps and EXIF; favorite, archive, delete, change date and location
 - **Collections**: albums, pinned, Recent Days, People, Trips, Memories, Featured Photos, media types (screenshots, selfies, Live, videos…), map
-- **Automatic organization**: AI tags, search by image content, face recognition, burst and near-duplicate grouping, trip detection, daily featured photos, memories by theme and person
+- **Automatic organization**: AI tags, search by tag / place / date, face recognition, burst and near-duplicate grouping, trip detection, daily featured photos, memories by theme and person
 - **Upload**: from the web page (zip supported), an iOS Shortcut, or straight into R2 with rclone or any S3 tool; new files are imported within about a minute
 - **Passcode lock** (optional): a 6-digit passcode on a lock screen; originals and thumbnails go through the same check
 
@@ -237,7 +237,7 @@ The browser reads each preview image and computes:
 - MobileCLIP2 preprocessing: resize the short side to 256, center-crop, divide pixels by 255, with **no** mean/std normalization
 - The LAION aesthetic head is itself linear (no activations between its layers), so distillation is a ridge regression on MobileCLIP2 embeddings fitted to the L/14 scores: rank correlation 0.84 in 5-fold cross-validation on the whole library
 - Also computed: sharpness, sharpness of the largest face, and a utility score (similarity to screenshot, document, receipt, QR code… prototypes versus photo prototypes)
-- Search by content: the frontend turns the query into a vector with the text tower and compares it with image embeddings
+- The text tower is only used by the offline tools (turning prompts into utility and theme prototype vectors, see "Offline tools" below); the frontend doesn't load it. The search box matches dates, or tag / category / place prefixes; there is no semantic search
 
 ### Derived data (daily, incremental by "dirty days")
 
@@ -266,7 +266,7 @@ When photos are added or removed, dates / places / categories change, analysis a
 
 - Faces in screenshots and documents are ignored. Creating a new person requires a clear, large, roughly frontal face (`det ≥ 0.8`, `≥ 40 px`, `|yaw| ≤ 45°`); other faces can only join existing people
 - Up to 20 exemplar faces per person (preferring ones you confirmed, spread across different days). Similarity to a person = mean of the top 3 cosines against the exemplars
-- Daily: a new face with ≥ 0.40 that beats the runner-up by ≥ 0.06 is assigned automatically; 0.30–0.40 goes to Review Photos. Unassigned faces are clustered with average linkage, and clusters become unnamed people
+- Daily: a new face with ≥ 0.40 that beats the runner-up by ≥ 0.06 is assigned automatically; 0.30–0.40 goes to Review Photos. Unassigned faces are clustered with average linkage, and clusters become unnamed people. Each day's pool is the newest 500 unassigned faces plus an older slice of 500 that moves back a step each day (covering two years in a few days), and shrinks as the number of people grows so one run stays within the free plan's CPU limit
 - You can name, merge, favorite (shown more), hide (shown nowhere), mark Not This Person, and set "me"
 
 ### Featured Photos
@@ -336,7 +336,7 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://your-domain/api/adm
 | `GET /api/admin/status` | Status of imports, analysis, queue, and the daily pipeline |
 | `POST /api/admin/daily` | Run the daily pipeline now |
 | `POST /api/admin/derive` / `people` / `featured` / `trips` / `memories` | Run one step (`memories?dry=1` only lists candidates; `?rebuild=1` rebuilds theme distributions) |
-| `POST /api/admin/stats/rebuild` | Rebuild daily summaries and library-wide distributions (after changing the image model) |
+| `POST /api/admin/stats/rebuild` | Rebuild daily summaries and library-wide distributions (after changing the image model); runs in pages through the daily derive step |
 | `POST /api/admin/analysis/rescore` | Recompute aesthetic and utility scores after changing the head / prototypes (in batches, with `after`) |
 | `POST /api/admin/retag` / `regeo` / `still` | Re-tag / re-geocode / fill in Live Photo still times |
 | `POST /api/admin/retry` | Retry failed jobs (`ids`, `type + target`, or all) |
