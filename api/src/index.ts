@@ -2836,7 +2836,8 @@ app.get('/api/categories', async (c) => {
     const db = c.env.photogallery_d1
     const archived = c.req.query('archived') === '1' ? '' : 'AND archived = 0'
     const [cats, todo] = await db.batch([
-      db.prepare(`SELECT category AS name, COUNT(*) AS count FROM assets WHERE category IS NOT NULL ${archived} GROUP BY category`),
+      // 各大类张数由触发器维护(category_counts,0054):只读几十行,不用扫全库
+      db.prepare(`SELECT category AS name, SUM(n) AS count FROM category_counts WHERE true ${archived} GROUP BY category`),
       // 待打标签的 = tag 任务(触发器维护,和 NEEDS_TAG 同一口径):只读待办的几行,不用扫全库
       db.prepare(`SELECT COUNT(*) AS n FROM tasks t CROSS JOIN assets a ON a.id = t.target WHERE t.type = 'tag' ${archived.replace('archived', 'a.archived')}`),
     ])
