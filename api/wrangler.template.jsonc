@@ -1,0 +1,61 @@
+// Worker 配置模板。不要直接改 wrangler.jsonc:它由 `node scripts/setup.mjs` 按这个模板和你的设置生成(不进代码库)。
+// 生成时会替换:name、D1 的 database_name / database_id、R2 桶名、队列名、域名(routes / workers_dev)、vars。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "photogallery",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-09",
+  // 前端(web/dist)和 API 在同一个 Worker 里:/api/* 和 /media/* 先进 Worker,其余是静态文件,找不到的回落到 index.html
+  "assets": {
+    "directory": "../web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/media/*"]
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "d1_databases": [
+    {
+      "binding": "photogallery_d1",
+      "database_name": "photogallery_d1",
+      "database_id": "",
+      "migrations_dir": "migrations",
+      "remote": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "R2_BUCKET",
+      "bucket_name": "photogallery"
+    }
+  ],
+  // 入库、打标签、地点解析、每天的派生计算都走这个队列;R2 的事件通知(新文件、删文件)也投到这里
+  "queues": {
+    "producers": [
+      {
+        "queue": "photogallery-queue",
+        "binding": "photogallery_queue"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "photogallery-queue",
+        "max_batch_size": 1,
+        "max_batch_timeout": 5,
+        "max_retries": 10,
+        "retry_delay": 60,
+        "max_concurrency": 2,
+        "dead_letter_queue": "photogallery-dlq"
+      }
+    ]
+  },
+  "observability": {
+    "enabled": true
+  },
+  // 打标签(Workers AI)、照片封面(Images)、视频转 MP4 和截帧(Media)
+  "ai": { "binding": "AI" },
+  "images": { "binding": "IMAGES" },
+  "media": { "binding": "MEDIA" },
+  // 每天一次:补投入库 → 派生 → 人物 → 精选 → 旅行 → 回忆(UTC 0:30 = 北京时间 8:30)
+  "triggers": { "crons": ["30 0 * * *"] },
+  "vars": {}
+}

@@ -1,0 +1,34 @@
+# macOS 系统文件
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Node.js 依赖
+node_modules/
+
+# 环境变量和敏感信息
+.env
+.env.*
+!.env.example
+
+# 日志
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# 前端构建产物
+web/dist/
+web/build/
+
+# 后端运行时文件（按项目实际情况保留）
+api/node_modules/
+api/.env
+
+# 部署时由 scripts/setup.mjs 生成(模板是 api/wrangler.template.jsonc)
+api/wrangler.jsonc
+api/.dev.vars
+.wrangler/
+
+# 本机工具
+.claude/
+.agy-tmp/

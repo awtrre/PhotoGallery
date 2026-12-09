@@ -1,0 +1,124 @@
+@import 'tailwindcss';
+/* Konsta UI 的主题(iOS 26 / Material),颜色、玻璃材质、安全区都在里面 */
+@import 'konsta/react/theme.css';
+
+html,
+body,
+#root {
+  height: 100%;
+}
+/* 添加到主屏幕后(standalone + 透明状态栏),iOS 26 起打开时给的视口比屏幕矮一个状态栏高,底下露一条白边、底栏跟着偏高(WebKit 301108)。
+   页面比视口高时 iOS 会把 App 撑满整块屏幕:根元素至少 = 视口 + 顶部安全区,上限 100lvh(顶部安全区为 0 的机型不至于能滚) */
+@media (display-mode: standalone) {
+  html {
+    min-height: min(100lvh, calc(100% + env(safe-area-inset-top)));
+  }
+  html,
+  body,
+  #root {
+    height: min(100lvh, calc(100vh + env(safe-area-inset-top)));
+  }
+}
+
+/* 万一 iOS 把可视区域往上平移了(平时不会:聚焦都带 preventScroll),整个 App 跟着往下移同样的距离,所有层待在原位。
+   变换也让 #root 成为里面 fixed 元素的定位基准(它本身就和屏幕一样大,平时没有区别);clip 让里面溢出的东西不会把它变成能滚动的。
+   --vv-top / --kb / --kb-dur 由 components/common/viewport.ts 维护 */
+#root {
+  transform: translateY(var(--vv-top, 0px));
+  overflow: clip;
+}
+
+/* 键盘:页面不跟着缩,键盘盖在上面;只有贴底的东西(底部搜索栏、按钮)加 .kb-dock,跟着键盘一起升降,停在键盘上方 12px。
+   平时离底 = 安全区 + 20(BAR_BOTTOM),所以要抬 --kb + 12 - (安全区 + 20)。过渡时长和键盘动画一样(viewport.ts 的 KB_MS) */
+:root {
+  --kb: 0px;
+  --kb-dur: 300ms;
+}
+.kb-dock {
+  transform: translate3d(0, calc(-1 * max(0px, var(--kb) - var(--k-safe-area-bottom) - 8px)), 0);
+  transition: transform var(--kb-dur) cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+body {
+  margin: 0;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  /* 这是 App 式的界面,不需要选中文字:否则长按封面、照片时 iOS 会出蓝色的文字选中高亮。输入框要能正常输入,单独放开 */
+  -webkit-user-select: none;
+  user-select: none;
+  overscroll-behavior: none;
+}
+
+/* 所有元素都不能长按选中(有的浏览器不把 user-select 往下继承,只写在 body 上会漏):只有输入框放开 */
+*,
+*::before,
+*::after {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+html {
+  -webkit-user-select: none;
+  user-select: none;
+}
+input,
+textarea,
+[contenteditable='true'] {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+img,
+video {
+  -webkit-user-drag: none;
+}
+
+/* 手势区域(瀑布流缩放、查看器滑动)要自己处理触摸 */
+.gesture {
+  touch-action: none;
+}
+
+/* 底部升起的页(Sheet)和菜单的动画。原本只在查看器里定义;长按菜单里的 Add to Album 在查看器外面也用到,所以放在全局 */
+@keyframes vwr-fade-in { from { opacity: 0 } to { opacity: 1 } }
+@keyframes vwr-fade-out { from { opacity: 1 } to { opacity: 0 } }
+@keyframes vwr-sheet-in { from { transform: translateY(100%) } to { transform: none } }
+@keyframes vwr-sheet-out { from { transform: none } to { transform: translateY(100%) } }
+@keyframes vwr-menu-in { from { opacity: 0; transform: scale(.7) } to { opacity: 1; transform: none } }
+
+/* 系统自带的滚动条全部隐藏(横向、纵向都是):页面上竖直方向的滚动条统一用 ScrollBar 组件画,样式一致 */
+* {
+  scrollbar-width: none;
+}
+*::-webkit-scrollbar {
+  display: none;
+}
+
+/* Loading 后面的三个点依次跳起来 */
+@keyframes dot-jump {
+  0%, 60%, 100% { transform: translateY(0); opacity: .55 }
+  30% { transform: translateY(-4px); opacity: 1 }
+}
+.loading-dot {
+  display: inline-block;
+  animation: dot-jump 1.1s ease-in-out infinite;
+}
+
+/* 苹果的"连续圆角"(squircle):弯曲从离角 1.6 倍半径的地方就慢慢开始,没有普通圆弧和直边接上时那道"折痕"。
+   Safari 还不支持 corner-shape,用遮罩画:一张 300×300 的 SVG(四角各 100,平滑度 0.6,和 iOS 一样),按九宫格贴上去,
+   四角按 1.6 倍半径缩放、中间拉伸,所以任何大小的元素都能用。sq-8 = 半径 8px;sq = 半径取 style 里的 --r。
+   border-radius 留着:它比连续圆角略大一圈,背景、点击态都在遮罩里面。遮罩会裁掉阴影,带阴影的(菜单)不要用 */
+@utility sq-* {
+  --r: calc(--value(integer) * 1px);
+  border-radius: var(--r);
+  -webkit-mask-box-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cpath d='M200 0c35 0 52.5 0 65.87 6.81a62.5 62.5 0 0 1 27.31 27.31c6.81 13.37 6.81 30.87 6.81 65.87L300 200c0 35 0 52.5 -6.81 65.87a62.5 62.5 0 0 1 -27.31 27.31c-13.37 6.81 -30.87 6.81 -65.870 6.81L100 300c-35 0 -52.5 0 -65.87 -6.81a62.5 62.5 0 0 1 -27.31 -27.31c-6.81 -13.37 -6.81 -30.87 -6.81 -65.87L0 100c0 -35 0 -52.5 6.81 -65.87a62.5 62.5 0 0 1 27.31 -27.31c13.37 -6.81 30.87 -6.81 65.87 -6.81Z'/%3E%3C/svg%3E")
+    100 / calc(var(--r) * 1.6);
+}
+/* 半径由 style 里的 --r 给(相册封面这种半径随大小变的) */
+@utility sq {
+  border-radius: var(--r);
+  -webkit-mask-box-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cpath d='M200 0c35 0 52.5 0 65.87 6.81a62.5 62.5 0 0 1 27.31 27.31c6.81 13.37 6.81 30.87 6.81 65.87L300 200c0 35 0 52.5 -6.81 65.87a62.5 62.5 0 0 1 -27.31 27.31c-13.37 6.81 -30.87 6.81 -65.870 6.81L100 300c-35 0 -52.5 0 -65.87 -6.81a62.5 62.5 0 0 1 -27.31 -27.31c-6.81 -13.37 -6.81 -30.87 -6.81 -65.87L0 100c0 -35 0 -52.5 6.81 -65.87a62.5 62.5 0 0 1 27.31 -27.31c13.37 -6.81 30.87 -6.81 65.87 -6.81Z'/%3E%3C/svg%3E")
+    100 / calc(var(--r) * 1.6);
+}

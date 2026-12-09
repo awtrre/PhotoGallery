@@ -1,0 +1,99 @@
+# 推到 main(或在 Actions 页手动 Run workflow):检查 → 一键部署到 Cloudflare(scripts/setup.mjs:建资源、迁移、secrets、部署、事件通知、CORS、WAF)。
+# Pull request 只做检查。没设 CLOUDFLARE_API_TOKEN 的仓库(比如 fork)只检查不部署。设置方法见 README 的"部署"。
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            api/package-lock.json
+            web/package-lock.json
+      - run: npm ci --prefix api
+      - run: npm ci --prefix web
+      # 照片分析的模型构建时从 HuggingFace 下载(web/vite.config.ts),按配置缓存
+      - uses: actions/cache@v4
+        with:
+          path: web/models-cache
+          key: models-${{ hashFiles('web/vite.config.ts') }}
+      - name: Typecheck API
+        run: web/node_modules/.bin/tsc --noEmit -p api
+      - name: Build web
+        run: npm --prefix web run build
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  deploy:
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Need a Cloudflare token
+        id: token
+        env:
+          T: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$T" ]; then
+            echo "::notice::没有设置 CLOUDFLARE_API_TOKEN,只检查不部署(见 README 的“部署”)"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.skip != '1'
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.skip != '1'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+      - run: npm ci --prefix api
+        if: steps.token.outputs.skip != '1'
+      - uses: actions/download-artifact@v4
+        if: steps.token.outputs.skip != '1'
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Setup & deploy
+        if: steps.token.outputs.skip != '1'
+        run: node scripts/setup.mjs --skip-build
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          # 部署设置(仓库 Variables;都可以不填,用默认值)
+          SITE_DOMAIN: ${{ vars.SITE_DOMAIN }}
+          WORKER_NAME: ${{ vars.WORKER_NAME }}
+          D1_NAME: ${{ vars.D1_NAME }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_LOCATION: ${{ vars.R2_LOCATION }}
+          QUEUE_NAME: ${{ vars.QUEUE_NAME }}
+          DLQ_NAME: ${{ vars.DLQ_NAME }}
+          TZ_OFFSET_MINUTES: ${{ vars.TZ_OFFSET_MINUTES }}
+          GEO_CONTACT: ${{ vars.GEO_CONTACT }}
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          LOCK_WALLPAPER: ${{ vars.LOCK_WALLPAPER }}
+          # 访问口令和 token(仓库 Secrets;不填就不改 Worker 上已有的)
+          PASSCODE: ${{ secrets.PASSCODE }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          UPLOAD_TOKEN: ${{ secrets.UPLOAD_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
