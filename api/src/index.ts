@@ -4,7 +4,7 @@ import { Hono, type Context } from 'hono'
 import exifr from 'exifr'
 import { stageZip, ZipLimitError, ZipFormatError, ZipCorruptError } from './zip'
 import { authRoutes, requireAuth, type AuthEnv } from './auth'
-import { buildStats, D, dayContribs, packOf, repack, unpackMoments, type Pack, decodeVec, deriveDays, dot, encodeVec, hexToBytes, loadSql, logicalDay, MOMENTS_SQL, percentiler, quantile, toDAsset, type LoadRow, type MomentLoadRow } from './derive'
+import { buildStats, D, dayContribs, packOf, repack, unpackMoments, type Pack, type PrevDerive, decodeVec, deriveDays, dot, encodeVec, hexToBytes, loadSql, logicalDay, MOMENTS_SQL, percentiler, quantile, toDAsset, type LoadRow, type MomentLoadRow } from './derive'
 import { Dist, distsFrom, type DenseHist, type Edges, type SparseHist } from './hist'
 import { faceSharpDist, Rebuild, rebuildEdges, type FaceSharpDist, REBUILD_RANGE_ASSETS_SQL, REBUILD_RANGE_MOMENTS_SQL, REBUILD_SAMPLE_ASSETS_SQL, REBUILD_SAMPLE_FACES_SQL, REBUILD_SAMPLE_MOMENTS_SQL, type RebuildAsset, type RebuildMoment } from './stats'
 import { batchSize, buildPool, centered, drawBatch, F, poolSize, type FeaturedCand } from './featured'
@@ -875,13 +875,21 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
   if (!days.length) return { days: 0, left: 0 }
   const dj = JSON.stringify(days)
   const model = CONFIG.ANALYSIS_CLIP_MODEL
-  const [rows, momentRows, packRows, oldRows, themes] = await Promise.all([
+  type PackRow = { block: number; ids: string; days: string; cens: ArrayBuffer | number[] }
+  const batchBlocks = JSON.stringify([...new Set(days.map(packOf))])
+  const [rows, momentRows, packRows, oldRows, themes, prevRows, prevMoments] = await Promise.all([
     db.prepare(loadSql(true, true)).bind(model, dj).all<LoadRow>(),
     db.prepare(MOMENTS_SQL).bind(Math.min(...days) - D.RECENT_DAYS, Math.max(...days), dj).all<MomentLoadRow>(), // 显著性只看前 90 天
-    db.prepare('SELECT block, ids, days, cens FROM moment_packs').all<{ block: number; ids: string; days: string; cens: ArrayBuffer | number[] }>(), // 全库瞬间中心,一块一行
+    // 先只读这批天所在的块(重新打包要用);有照片要重算独特性时再读其余的块
+    db.prepare('SELECT block, ids, days, cens FROM moment_packs WHERE block IN (SELECT value FROM json_each(?1))').bind(batchBlocks).all<PackRow>(),
     db.prepare('SELECT day, n, vsum, hist FROM day_stats WHERE day IN (SELECT value FROM json_each(?1))').bind(dj).all<{ day: number; n: number; vsum: ArrayBuffer | number[] | null; hist: string }>(),
     loadThemes(db),
+    // 这批天上次的结果:瞬间没变的天沿用独特性(derive.ts UNIQ_REUSE)
+    db.prepare("SELECT asset_id AS id, moment_id AS moment, uniq, json_extract(parts, '$.vh') AS vh FROM asset_derived WHERE day IN (SELECT value FROM json_each(?1))").bind(dj).all<{ id: string; moment: string; uniq: number | null; vh: string | null }>(),
+    db.prepare('SELECT id, day, hex(centroid) AS cen FROM moments WHERE day IN (SELECT value FROM json_each(?1))').bind(dj).all<{ id: string; day: number; cen: string | null }>(),
   ])
+  const prev: PrevDerive = { assets: new Map(prevRows.results.map((r) => [r.id, { moment: r.moment, uniq: r.uniq, vh: r.vh }])), moments: new Map(days.map((d) => [d, new Map()])) }
+  for (const m of prevMoments.results) prev.moments.get(m.day)?.set(m.id, m.cen)
   const assets = rows.results.map(toDAsset)
   const old = oldRows.results.map((r) => ({ n: r.n, vsum: f32(r.vsum), hist: JSON.parse(r.hist) as SparseHist }))
   // 其他天 = 总和 − 这批天的旧贡献;均值、各项百分位都在"其他天 + 这批新算的"上算
@@ -901,9 +909,20 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
     }
   const stats = buildStats(dists, assets)
   const batchDays = new Set(days)
-  const packs = new Map(packRows.results.map((p) => [p.block, { ids: JSON.parse(p.ids) as string[], days: JSON.parse(p.days) as number[], cens: blobBytes(p.cens) } satisfies Pack]))
-  const refs = [...packs.values()].flatMap((p) => unpackMoments(p).filter((m) => !batchDays.has(m.day)))
-  const r = deriveDays(assets, { stats, mu: meanOf(nb, withBatch), moments: momentRows.results, refs, dists })
+  /** deriveDays 会把这批新算的值加进 ctx.dists;先试的那一次可能作废,给它一份副本 */
+  const cloneDists = (ds: typeof dists) => Object.fromEntries(Object.entries(ds).map(([k, d]) => [k, new Dist(d.edges, { n: Array.from(d.n), eq: Array.from(d.eq) })])) as typeof dists
+  const toPack = (p: PackRow): Pack => ({ ids: JSON.parse(p.ids) as string[], days: JSON.parse(p.days) as number[], cens: blobBytes(p.cens) })
+  const packs = new Map(packRows.results.map((p) => [p.block, toPack(p)]))
+  const ctx = { stats, mu: meanOf(nb, withBatch), moments: momentRows.results, prev }
+  // 先不给全库瞬间中心:瞬间都没变的话独特性全部沿用,不用读;有要重算的再读全部的块、重算一遍(结果和一开始就给一样)
+  let r = deriveDays(assets, { ...ctx, dists: cloneDists(dists) })
+  let refsRead = 0
+  if (r.needRefs) {
+    const others = (await db.prepare('SELECT block, ids, days, cens FROM moment_packs WHERE block NOT IN (SELECT value FROM json_each(?1))').bind(batchBlocks).all<PackRow>()).results
+    const refs = [...packs.values(), ...others.map(toPack)].flatMap((p) => unpackMoments(p).filter((m) => !batchDays.has(m.day)))
+    refsRead = refs.length
+    r = deriveDays(assets, { ...ctx, refs, dists })
+  }
   const contribs = dayContribs(assets, r, totals.edges, days)
   // 新的总和 = 其他天 + 这批新的贡献
   const fresh = [...contribs].map(([day, c]) => ({ day, ...c }))
@@ -971,7 +990,7 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
   if (!themes.same) console.log('[主题相似度] 主题原型变了,整库重算', await backfillThemeSims(db, themes)) // 只在改了提示词 / 换模型时
   const left = await dirtyLeft(db)
   const read = [rows, momentRows, oldRows, packRows].reduce((x, y) => x + (y.meta?.rows_read ?? 0), 0) // 这批读了多少行(和库多大无关,12.1)
-  const result = { at: started, ms: Date.now() - started, days: days.length, left, read, written: rowsWritten, window: momentRows.results.length, ...r.stats }
+  const result = { at: started, ms: Date.now() - started, days: days.length, left, read, written: rowsWritten, window: momentRows.results.length, refs: refsRead, ...r.stats }
   await db.prepare("INSERT INTO app_state (key, value) VALUES ('last_derive', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(JSON.stringify(result)).run()
   console.log('[派生计算]', result)
   return result

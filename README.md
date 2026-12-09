@@ -256,7 +256,7 @@ When photos are added or removed, dates / places / categories change, analysis a
 
    - People: each large-enough face scores "who × how much of the frame × how sharp" (named / favorite person 1, "me" 0.8, unnamed person 0.6, stranger 0.3)
    - Event: the moment's salience (burst groups, duration, novelty)
-   - Uniqueness: mean distance to the 10 nearest moment centroids (per moment, not pairwise per photo)
+   - Uniqueness: mean distance to the 10 nearest moment centroids (per moment, not pairwise per photo). Changes on other days barely move it, so a dirty day whose moments are unchanged (same ids and centroids, photo's own vector unchanged) keeps the stored value; only days whose moments changed are compared against the whole library
    - Preference: favorited, in albums, shared, viewed
    - Technical quality (sharpness) multiplies the total, so blurry photos can't rank high on aesthetics alone
 
