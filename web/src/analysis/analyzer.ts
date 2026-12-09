@@ -7,7 +7,6 @@
 
 import { api, ApiError } from '../api/client'
 import type { Item } from '../api/types'
-import { corsUrl } from '../lib/corsUrl'
 import { ANALYSIS as A } from './config'
 import type { AnalysisOut, WorkerIn, WorkerOut } from './worker'
 
@@ -119,7 +118,7 @@ let stopped = false // 代码版本过期等,不再跑
 const background = () => !stopped && state.manual && (state.power === 'charging' || !document.hidden)
 
 async function fetchBlob(url: string): Promise<Blob> {
-  const res = await fetch(corsUrl(url), { mode: 'cors' })
+  const res = await fetch(url)
   if (!res.ok) throw new Error(`Image not available (${res.status})`)
   return res.blob()
 }

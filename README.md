@@ -45,7 +45,6 @@ On every push to `main`, GitHub Actions runs `scripts/setup.mjs`, which sets up 
 | Secrets | Sets the passcode, session secret, and upload / admin tokens. Generates a session secret if you didn't provide one. **Secrets are set before deploying**, so the site is never briefly unlocked |
 | Deploy | Builds the frontend, deploys the Worker, binds your custom domain (or uses `*.workers.dev` if there is none) |
 | Event notifications | New and deleted files under `Photos/` in the bucket → queue (so files copied straight into R2 are imported too) |
-| CORS | Only when `R2_PUBLIC_URL` is set and there is no passcode; by default photos are served same-origin from `/media/` and need no CORS |
 | WAF | Only with `SITE_DOMAIN`: rate-limits `/api/auth/login` (5 requests per 10 s per IP); with a passcode, blocks `/api/admin/*` requests that carry no credentials at the edge. Only rules whose description starts with `[photogallery]` are added or replaced; your own rules are kept |
 
 ### 1. Fork this repository
@@ -100,7 +99,6 @@ Secrets you leave empty don't overwrite values already set on the Worker (you ca
 | `QUEUE_NAME` / `DLQ_NAME` | `<WORKER_NAME>-queue` / `-dlq` | |
 | `TZ_OFFSET_MINUTES` | `480` | Your UTC offset in minutes (480 = UTC+8). Video capture times and "today" use it |
 | `GEO_CONTACT` | none | Contact info for reverse geocoding (OpenStreetMap Nominatim); its usage policy asks for one |
-| `R2_PUBLIC_URL` | none | The bucket's public domain. Only used **without a passcode** (images load straight from R2, saving Worker requests) |
 | `LOCK_WALLPAPER` | none | Lock screen wallpaper (an R2 key or an image URL) |
 
 ### 4. Run it
@@ -159,11 +157,11 @@ With `PASSCODE` set:
 
 - The site opens on a lock screen asking for 6 digits. Logging in sets a long-lived `__Host-pg_session` cookie (HttpOnly, Secure, SameSite)
 - After 5 wrong attempts the IP is locked out for 1 minute, then 5 minutes, 15 minutes, 1 hour (tracked in D1's `auth_attempts`), on top of the WAF rate limit
-- All of `/api/*` and `/media/*` (originals, thumbnails, video) require login. Photos are no longer served from the bucket's public domain; the Worker reads R2 and returns them
+- All of `/api/*` and `/media/*` (originals, thumbnails, video) require login. Photos are always read from R2 by the Worker and served same-origin from `/media/`, so no CORS setup is needed
 - `UPLOAD_TOKEN` can only call the upload endpoints; `ADMIN_TOKEN` can only call `/api/admin/*`
 - Changing `SESSION_SECRET` logs out every device
 
-**If your bucket had a public domain** (R2 → bucket → Settings → Public access / Custom Domains), turn it off once the passcode is on; otherwise anyone who knows a file's address can open the original and bypass the passcode. The setup script warns you when it detects this.
+**If your bucket had a public domain** (R2 → bucket → Settings → Public access / Custom Domains), turn it off once the passcode is on; otherwise anyone who knows a file's address can open the original and bypass the passcode.
 
 Without `PASSCODE` the library is simply public, with no lock screen.
 

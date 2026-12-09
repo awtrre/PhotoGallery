@@ -12,13 +12,12 @@
 //   4. 设置 Worker 的 secrets(口令、会话密钥、上传 / 管理 token;会话密钥没有就自动生成一个)
 //   5. 构建前端、部署 Worker(绑定自定义域名,没有域名就用 workers.dev)
 //   6. R2 事件通知:Photos/ 下新建、删除文件 → 队列(照片上传到 R2 后一分钟内自动入库)
-//   7. R2 的 CORS(只有设了 R2_PUBLIC_URL 才需要)
-//   8. WAF(设了 SITE_DOMAIN 才做):口令登录限速;开了口令时,没带凭证的 /api/admin/* 在边缘直接拦掉
+//   7. WAF(设了 SITE_DOMAIN 才做):口令登录限速;开了口令时,没带凭证的 /api/admin/* 在边缘直接拦掉
 //
 // 设置都从环境变量读(GitHub Actions 里是仓库的 Secrets / Variables,见 README 的"部署"):
 //   CLOUDFLARE_API_TOKEN(必填)  CLOUDFLARE_ACCOUNT_ID(账号下只有一个时可以不填)
 //   SITE_DOMAIN  WORKER_NAME  D1_NAME  R2_BUCKET  R2_LOCATION  QUEUE_NAME  DLQ_NAME
-//   TZ_OFFSET_MINUTES  GEO_CONTACT  R2_PUBLIC_URL  LOCK_WALLPAPER          (Worker 的 vars)
+//   TZ_OFFSET_MINUTES  GEO_CONTACT  LOCK_WALLPAPER                         (Worker 的 vars)
 //   PASSCODE  SESSION_SECRET  UPLOAD_TOKEN  ADMIN_TOKEN                    (Worker 的 secrets)
 
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -44,7 +43,6 @@ const BUCKET = env('R2_BUCKET', WORKER)
 const QUEUE = env('QUEUE_NAME', `${WORKER}-queue`)
 const DLQ = env('DLQ_NAME', `${WORKER}-dlq`)
 const DOMAIN = env('SITE_DOMAIN').replace(/^https?:\/\//, '').replace(/\/.*$/, '')
-const R2_PUBLIC_URL = env('R2_PUBLIC_URL').replace(/\/+$/, '')
 
 const log = (...a) => console.log(...a)
 const step = (s) => log(`\n▶ ${s}`)
@@ -153,7 +151,7 @@ conf.queues.producers[0].queue = QUEUE
 Object.assign(conf.queues.consumers[0], { queue: QUEUE, dead_letter_queue: DLQ })
 if (DOMAIN) conf.routes = [{ pattern: DOMAIN, custom_domain: true }]
 else conf.workers_dev = true
-for (const k of ['TZ_OFFSET_MINUTES', 'GEO_CONTACT', 'R2_PUBLIC_URL', 'LOCK_WALLPAPER']) if (env(k)) conf.vars[k] = env(k)
+for (const k of ['TZ_OFFSET_MINUTES', 'GEO_CONTACT', 'LOCK_WALLPAPER']) if (env(k)) conf.vars[k] = env(k)
 const generated = `// 由 scripts/setup.mjs 按 wrangler.template.jsonc 生成,不要手改(改模板或设置后重跑 setup)\n${JSON.stringify(conf, null, 2)}\n`
 if (!DRY) writeFileSync(join(API, 'wrangler.jsonc'), generated)
 did(`${DOMAIN ? `域名 ${DOMAIN}` : 'workers.dev'};vars: ${Object.keys(conf.vars).join(', ') || '无'}`)
@@ -227,19 +225,7 @@ else {
   did(`${PREFIX} 的 ${ACTIONS.join(', ')} → ${QUEUE}`)
 }
 
-// ---------- 7. CORS ----------
-
-step('R2 CORS')
-if (R2_PUBLIC_URL && !passcodeOn) {
-  const origins = [DOMAIN ? `https://${DOMAIN}` : null, 'http://localhost:5173'].filter(Boolean)
-  await write('PUT', `${A}/r2/buckets/${BUCKET}/cors`, { rules: [{ allowed: { origins, methods: ['GET', 'HEAD'] }, maxAgeSeconds: 86400 }] })
-  did(`允许 ${origins.join(', ')} 读(GET、HEAD)`)
-} else {
-  log('  不需要:照片走同源的 /media/')
-  if (R2_PUBLIC_URL && passcodeOn) warn('开了口令却还设了 R2_PUBLIC_URL:网页不会用它,但只要桶还绑着公开域名,知道地址的人就能绕过口令直接打开原图。建议在 R2 桶设置里把公开域名关掉')
-}
-
-// ---------- 8. WAF ----------
+// ---------- 7. WAF ----------
 
 step('WAF')
 if (!DOMAIN) log('  跳过:没有设置 SITE_DOMAIN(workers.dev 上不能配 WAF)')

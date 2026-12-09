@@ -1,7 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { Hono, type Context } from 'hono'
-import { cors } from 'hono/cors'
 import exifr from 'exifr'
 import { stageZip, ZipLimitError, ZipFormatError, ZipCorruptError } from './zip'
 import { authRoutes, requireAuth, type AuthEnv } from './auth'
@@ -100,7 +99,6 @@ type Bindings = AuthEnv & {
 class PermanentError extends Error {}
 
 const app = new Hono<{ Bindings: Bindings }>()
-app.use('*', cors())
 // 访问口令(可选,没设 PASSCODE 时什么都不拦,见 auth.ts)
 app.use('/api/*', requireAuth)
 app.use('/media/*', requireAuth)

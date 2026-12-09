@@ -43,7 +43,6 @@
 | Secrets | 设置口令、会话密钥、上传 / 管理 token。会话密钥没给就自动生成。**先设 secrets 再部署**,不会有一段没锁的时间 |
 | 部署 | 构建前端，部署 Worker,绑定自定义域名(没有域名就用 `*.workers.dev`) |
 | 事件通知 | R2 桶 `Photos/` 下新建、删除文件 → 队列(直接传进 R2 的照片也会自动入库) |
-| CORS | 只有设了 `R2_PUBLIC_URL` 且没开口令时才配；默认照片走同源的 `/media/`,不需要跨域 |
 | WAF | 设了 `SITE_DOMAIN` 才配:`/api/auth/login` 限速(每 IP 10 秒 5 次);开了口令时，没带凭证的 `/api/admin/*` 在边缘直接拦掉。只增删带 `[photogallery]` 前缀的规则，不动你自己的 |
 
 ### 1. Fork 这个仓库
@@ -98,7 +97,6 @@ Secrets 不填的项，不会改 Worker 上已有的值(可以直接在 Cloudfla
 | `QUEUE_NAME` / `DLQ_NAME` | `<WORKER_NAME>-queue` / `-dlq` | |
 | `TZ_OFFSET_MINUTES` | `480` | 你所在的时区(分钟)。视频的拍摄时间、"今天"按它算 |
 | `GEO_CONTACT` | 无 | 反向地理编码(OpenStreetMap Nominatim)的联系方式，按它的使用政策建议填 |
-| `R2_PUBLIC_URL` | 无 | 桶的公开域名。只在**不开口令**时有用(图片直接从 R2 取，省 Worker 请求) |
 | `LOCK_WALLPAPER` | 无 | 锁屏页的壁纸(R2 里的 key 或图片地址) |
 
 ### 4. 跑一次
@@ -157,11 +155,11 @@ CLOUDFLARE_API_TOKEN=... SITE_DOMAIN=photos.example.com PASSCODE=123456 node scr
 
 - 打开网页先看到锁屏页，输入 6 位数字。登录后发一个 `__Host-pg_session` cookie(HttpOnly、Secure、SameSite),长期有效
 - 输错 5 次后按 IP 锁定 1 分钟、5 分钟、15 分钟、1 小时(记在 D1 的 `auth_attempts`),外加 WAF 的限速
-- 所有 `/api/*` 和 `/media/*`(原图、缩略图、视频)都要登录。照片不再从 R2 公开域名取，而是由 Worker 读 R2 后返回
+- 所有 `/api/*` 和 `/media/*`(原图、缩略图、视频)都要登录。照片一律由 Worker 读 R2 后从同源的 `/media/` 返回，不需要配 CORS
 - `UPLOAD_TOKEN` 只能调上传接口;`ADMIN_TOKEN` 只能调 `/api/admin/*`
 - 改 `SESSION_SECRET` 会让所有设备都要重新输口令
 
-**如果你的桶以前绑过公开域名**(R2 → 桶 → Settings → Public access / Custom Domains),开了口令后记得关掉，否则知道地址的人可以绕过口令直接打开原图。部署脚本发现这种情况会提醒你。
+**如果你的桶以前绑过公开域名**(R2 → 桶 → Settings → Public access / Custom Domains),开了口令后记得关掉，否则知道地址的人可以绕过口令直接打开原图。
 
 不设 `PASSCODE` 就是普通的公开相册，没有锁屏页。
 

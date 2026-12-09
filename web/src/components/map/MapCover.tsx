@@ -1,7 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { api } from '../../api/client'
 import type { MapItem } from '../../api/types'
-import { corsUrl } from '../../lib/corsUrl'
 
 /** Pinned 里 Map 的封面:一张地图截图(和地图页同一个底图),中间是最新一张有位置的照片的缩略图(和地图上的一样带白边和小尖角)。
  *  截图在后台用一个看不见的地图画一次,照片也直接画进这张图里(合成一张,长按浮起来时不用再单独加载照片,不会先灰一下),
@@ -13,14 +12,13 @@ const shots = new Map<string, Promise<string>>()
 
 const keyOf = (it: MapItem, dark: boolean) => `mapcover3:${it.id}:${it.lat.toFixed(2)},${it.lon.toFixed(2)}:${dark ? 'd' : 'l'}`
 
-/** 跨域读缩略图(R2 配了 CORS,允许本站读;不这样读的话画进 canvas 之后就导不出图了),地址见 corsUrl */
+/** 读缩略图(同源的 /media/,画进 canvas 后可以导出) */
 function loadThumb(url: string): Promise<HTMLImageElement> {
   return new Promise((ok, fail) => {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
     img.onload = () => ok(img)
     img.onerror = () => fail(new Error('thumb'))
-    img.src = corsUrl(url)
+    img.src = url
   })
 }
 

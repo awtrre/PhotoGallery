@@ -3,7 +3,7 @@
 import { env as workerEnv } from 'cloudflare:workers'
 
 // 全局配置。和部署有关的几项从 Worker 的环境变量读(wrangler.jsonc 的 vars,由 scripts/setup.mjs 按仓库变量生成):
-// R2_PUBLIC_URL、TZ_OFFSET_MINUTES、GEO_CONTACT,见 README 的"配置"
+// TZ_OFFSET_MINUTES、GEO_CONTACT,见 README 的"配置"
 
 const envVar = (name: string) => {
   const v = (workerEnv as Record<string, unknown>)[name]
@@ -11,10 +11,6 @@ const envVar = (name: string) => {
 }
 
 export const CONFIG = {
-  /** R2 桶的公开域名(可选,如 https://photos-r2.example.com)。不设、或开了访问口令时,照片都走同源的 /media/<key> */
-  get CUSTOM_DOMAIN() {
-    return envVar('R2_PUBLIC_URL')?.replace(/\/+$/, '')
-  },
   R2_PREFIX: 'Photos/', // 原文件前缀(只读)
   APP_PREFIX: 'Photos/_app/', // 程序唯一允许写入的前缀
   /** 你所在的时区(分钟,中国 = 480):视频创建时间是 UTC,按它换算成墙上时间;"今天"、每天的逻辑日也按它算 */
@@ -798,10 +794,9 @@ export function stagedType(segs: string[]): { ext: string; contentType: string }
 // ---------------------------------------------------------------------------
 
 /**
- * 前端拿到的照片地址:默认是同源的 /media/<key>,由 Worker 从 R2 读(开了访问口令时先验 cookie,见 auth.ts)。
- * 没开口令、又设了 R2_PUBLIC_URL 时直接给 R2 公开域名下的地址(省 Worker 请求;这时桶要配 CORS,setup 会配)
+ * 前端拿到的照片地址:同源的 /media/<key>,由 Worker 从 R2 读(开了访问口令时先验 cookie,见 auth.ts)。同源,不需要 CORS
  */
-export const publicUrl = (key: string) => (!envVar('PASSCODE') && CONFIG.CUSTOM_DOMAIN ? `${CONFIG.CUSTOM_DOMAIN}/` : '/media/') + encodeKeyForUrl(key)
+export const publicUrl = (key: string) => '/media/' + encodeKeyForUrl(key)
 
 /** 相册集封面用的缩略图地址 */
 export const coverThumb = (id: string) => publicUrl(derivedKeys(id).thumb)

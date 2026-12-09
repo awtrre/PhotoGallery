@@ -1,6 +1,5 @@
 import { api } from '../../api/client'
 import type { Item } from '../../api/types'
-import { corsUrl } from '../../lib/corsUrl'
 
 /** 苹果设备(iPhone / iPad / Mac):分享走系统分享栏;其他设备直接下载原文件 */
 export const isApple = () => {
@@ -139,8 +138,7 @@ export async function copyImage(item: Item): Promise<void> {
   if (item.kind === 'video') throw new Error('Videos can’t be copied')
   const toPng = async () => {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.src = corsUrl(item.preview)
+    img.src = item.preview
     await img.decode()
     const canvas = document.createElement('canvas')
     canvas.width = img.naturalWidth

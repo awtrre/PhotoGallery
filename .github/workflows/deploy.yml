@@ -1,4 +1,4 @@
-# 推到 main(或在 Actions 页手动 Run workflow):检查 → 一键部署到 Cloudflare(scripts/setup.mjs:建资源、迁移、secrets、部署、事件通知、CORS、WAF)。
+# 推到 main(或在 Actions 页手动 Run workflow):检查 → 一键部署到 Cloudflare(scripts/setup.mjs:建资源、迁移、secrets、部署、事件通知、WAF)。
 # Pull request 只做检查。没设 CLOUDFLARE_API_TOKEN 的仓库(比如 fork)只检查不部署。设置方法见 README 的"部署"。
 name: Deploy
 
@@ -90,7 +90,6 @@ jobs:
           DLQ_NAME: ${{ vars.DLQ_NAME }}
           TZ_OFFSET_MINUTES: ${{ vars.TZ_OFFSET_MINUTES }}
           GEO_CONTACT: ${{ vars.GEO_CONTACT }}
-          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
           LOCK_WALLPAPER: ${{ vars.LOCK_WALLPAPER }}
           # 访问口令和 token(仓库 Secrets;不填就不改 Worker 上已有的)
           PASSCODE: ${{ secrets.PASSCODE }}
