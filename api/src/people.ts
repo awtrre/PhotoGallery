@@ -231,7 +231,7 @@ export type AssignResult = {
  */
 export type AssignCtx = { taken?: { asset: string; person: number }[]; together?: Set<string> }
 
-export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Set<string>, answered: Set<string>, q: FaceSharp, cluster: boolean, touched: Set<number> = new Set(), ctx: AssignCtx = {}): AssignResult {
+export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Set<string>, q: FaceSharp, cluster: boolean, touched: Set<number> = new Set(), ctx: AssignCtx = {}): AssignResult {
   const person = new Map<number, number | null>(faces.map((f) => [f.id, f.person]))
   const suggest = new Map<number, number | null>(faces.map((f) => [f.id, f.suggest]))
   const ex = new Map(people.map((p) => [p.id, p.exemplars]))
@@ -389,7 +389,6 @@ export function assignAndCluster(faces: PFace[], people: PersonEx[], rejects: Se
       if (!changed.has(a)) continue
       for (const b of unnamed) {
         if (a === b || (changed.has(b) && b < a)) continue // 两个都变了的只算一次
-        if (answered.has(`${Math.min(a, b)}:${Math.max(a, b)}`)) continue // 你说过不是同一个人
         if (simSets(exOf(a), exOf(b)) < P.MERGE) continue
         const ra = ufind(a), rb = ufind(b)
         if (ra === rb || clash(ra, rb)) continue

@@ -554,7 +554,7 @@ const iou = (a: { x: number; y: number; w: number; h: number }, b: { x: number; 
 }
 /**
  * 同一张照片里两个框是不是同一张脸(切块检测时相邻块各检出一个):IoU > 0.3,或小框一半以上落在大框里、而且面积不小于大框的 1/4。
- * 和浏览器端 analysis/worker.ts 的 nms 同一条规则;入库时再筛一遍,存量用 POST /api/admin/faces/dedupe 清
+ * 和浏览器端 analysis/worker.ts 的 nms 同一条规则;入库时再筛一遍
  */
 const sameFace = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) => {
   const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x))
@@ -628,57 +628,6 @@ app.post('/api/analysis', async (c) => {
     }
     // 不马上派生:触发器把那几天标脏,早上那批一起算(12.2)。Recent Days 不等派生(第 8 节"不等分析")
     return c.json({ success: true, saved, rejected })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
-/**
- * 回填存量照片的 time_src / tz_min(0026 之前入库的)。每次处理 ?limit= 张(默认 30)还没有 time_src 的,返回还剩多少。
- * 判断:重新读文件自带的时间(Live 和照片读照片的 EXIF,视频读创建时间),
- * - 和库里的 taken_at 一致(差不到 2 秒)→ exif,时区取文件里记的;
- * - 文件有时间但和库里不一致 → 你手动改过 → manual;
- * - 文件没有时间 → name(当初用的是文件名日期 + 上传时刻;ID 都带日期,分不出 upload,统一记 name)。
- * 视频以前固定按 +8 换算,这里也按 +8 比对;拍摄地时区不是 +8 的视频只回填两列、不改 taken_at,数量在 tzOther 里报告
- */
-app.post('/api/admin/backfill-time', async (c) => {
-  const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || 30, 1), 100)
-  const env = c.env
-  const db = env.photogallery_d1
-  try {
-    const rows = (await db.prepare('SELECT id, kind, key_original, key_video, taken_at FROM assets WHERE time_src IS NULL ORDER BY id LIMIT ?1').bind(limit).all<{ id: string; kind: string; key_original: string; key_video: string | null; taken_at: number }>()).results
-    const counts = { exif: 0, manual: 0, name: 0, failed: 0, tzOther: 0 }
-    const stmts: D1PreparedStatement[] = []
-    const one = async (r: (typeof rows)[number]) => {
-      let own: number | null = null
-      let tz: number | null = null
-      try {
-        if (r.kind === 'video') {
-          const key = r.key_video ?? r.key_original
-          const head = await env.R2_BUCKET.head(key)
-          const probe = head ? await probeVideo(env.R2_BUCKET, key, head.size) : null
-          // 有 creationdate 用它;没有的按以前的口径(mvhd + 8 小时)比对
-          own = probe?.wallMs ?? (probe?.createdAtUtc != null ? probe.createdAtUtc + CONFIG.VIDEO_UTC_OFFSET_MINUTES * 60000 : null)
-          tz = probe?.tzMin ?? null
-        } else {
-          const exif = await readExif(env, r.key_original)
-          own = exif.takenAt
-          tz = exif.tzMin
-        }
-      } catch (e) {
-        console.warn(`[回填时间来源失败] ${r.id}`, e)
-        counts.failed++
-      }
-      let src: TimeSrc = 'name'
-      if (plausibleTime(own)) src = Math.abs(own - r.taken_at) < 2000 ? 'exif' : 'manual'
-      if (src === 'exif' && tz !== null && tz !== CONFIG.VIDEO_UTC_OFFSET_MINUTES && r.kind === 'video') counts.tzOther++
-      counts[src as 'exif' | 'manual' | 'name']++
-      stmts.push(db.prepare('UPDATE assets SET time_src = ?2, tz_min = ?3 WHERE id = ?1 AND time_src IS NULL').bind(r.id, src, src === 'exif' ? tz : null))
-    }
-    for (let i = 0; i < rows.length; i += 6) await Promise.all(rows.slice(i, i + 6).map(one))
-    if (stmts.length) await db.batch(stmts)
-    const left = await db.prepare('SELECT COUNT(*) AS n FROM assets WHERE time_src IS NULL').first<{ n: number }>()
-    return c.json({ success: true, done: rows.length, counts, left: left?.n ?? 0 })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
@@ -2102,10 +2051,7 @@ async function runPeople(env: Bindings, force = false) {
   const sliceRows = from ? await db.prepare(POOL_SQL).bind(poolSlice, from.t, from.id).all<FaceRow & { t: number }>() : noPool
   const nextCursor = sliceRows.results.length >= poolSlice ? tail(sliceRows.results) : null
   const poolRows = { results: [...recentRows.results, ...sliceRows.results], meta: { rows_read: ((recentRows as { meta?: { rows_read?: number } }).meta?.rows_read ?? 0) + ((sliceRows as { meta?: { rows_read?: number } }).meta?.rows_read ?? 0) } }
-  const [newRows, pairRows] = await Promise.all([
-    db.prepare(NEW_FACES_SQL).bind(newLimit).all<FaceRow>(),
-    db.prepare('SELECT a, b FROM person_pairs WHERE answer IS NOT NULL').all<{ a: number; b: number }>(),
-  ])
+  const newRows = await db.prepare(NEW_FACES_SQL).bind(newLimit).all<FaceRow>()
   const seen = newRows.results.map((r) => r.id)
   const byId = new Map<number, PFace>()
   for (const r of [...newRows.results.filter((x) => x.ok), ...poolRows.results]) {
@@ -2136,7 +2082,6 @@ async function runPeople(env: Bindings, force = false) {
       faces,
       peopleRows.results.map((p) => ({ id: p.id, name: p.name, exemplars: unpackVecs(p.exemplars) })),
       new Set(rejects.map((x) => `${x.face_id}:${x.person_id}`)),
-      new Set(pairRows.results.map((x) => `${x.a}:${x.b}`)),
       q,
       full,
       touched,
@@ -2509,90 +2454,6 @@ app.get('/api/people/candidates', async (c) => {
   for (const p of piles) out.push({ key: `f${p.faces[0]}`, person: null, faces: p.faces, photos: p.assets.size, cover: p.cover })
   out.sort((a, b) => b.photos - a.photos)
   return c.json({ success: true, candidates: out.slice(0, 60) })
-})
-
-/**
- * 清掉存量里同一张脸检出两次的(sameFace)。默认只数不删;?apply=1 才删。
- * 留哪张:你确认过的 > 有归属的 > 检测分高的。删完重数涉及的人的照片数
- */
-app.post('/api/admin/faces/dedupe', async (c) => {
-  const db = c.env.photogallery_d1
-  const rows = (
-    await db
-      .prepare('SELECT id, asset_id, x, y, w, h, det, person_id, src FROM faces WHERE asset_id IN (SELECT asset_id FROM faces GROUP BY asset_id HAVING COUNT(*) > 1) ORDER BY asset_id')
-      .all<{ id: number; asset_id: string; x: number; y: number; w: number; h: number; det: number; person_id: number | null; src: string }>()
-  ).results
-  const rank = (f: (typeof rows)[number]) => (f.src === 'user' ? 4 : 0) + (f.person_id !== null ? 2 : 0) + f.det
-  const drop: number[] = []
-  const touched = new Set<number>()
-  for (let i = 0; i < rows.length; ) {
-    let j = i
-    while (j < rows.length && rows[j].asset_id === rows[i].asset_id) j++
-    const keep: typeof rows = []
-    for (const f of rows.slice(i, j).sort((a, b) => rank(b) - rank(a))) {
-      if (keep.some((k) => sameFace(k, f))) {
-        drop.push(f.id)
-        if (f.person_id !== null) touched.add(f.person_id)
-      } else keep.push(f)
-    }
-    i = j
-  }
-  if (c.req.query('apply') === '1' && drop.length) {
-    for (let i = 0; i < drop.length; i += 500) await db.prepare('DELETE FROM faces WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(drop.slice(i, i + 500))).run()
-    if (touched.size) await recountPhotos(db, [...touched])
-  }
-  return c.json({ success: true, duplicates: drop.length, people: [...touched], applied: c.req.query('apply') === '1' })
-})
-
-/**
- * 存量修正(12.4):一张照片里一个人只留一张脸。同一个人在一张照片里有两张以上(不是同一张脸检出两次的)时,
- * 留你确认过的,没有就留最像他范例的那张;其余的取消归属并记进 face_rejects(以后不会再分回来),之后可以在 People 的 + 里起名。
- * 默认只看不改;?apply=1 才写。先跑 /api/admin/faces/dedupe?apply=1 去掉重复框
- */
-app.post('/api/admin/faces/one-per-person', async (c) => {
-  const db = c.env.photogallery_d1
-  const rows = (
-    await db
-      .prepare(`SELECT f.id, f.asset_id, f.person_id, f.src, f.x, f.y, f.w, f.h, hex(f.emb) AS emb, p.exemplars FROM faces f JOIN people p ON p.id = f.person_id
-        WHERE (f.asset_id, f.person_id) IN (SELECT asset_id, person_id FROM faces WHERE person_id IS NOT NULL GROUP BY asset_id, person_id HAVING COUNT(*) > 1)
-        ORDER BY f.asset_id, f.person_id`)
-      .all<{ id: number; asset_id: string; person_id: number; src: string; x: number; y: number; w: number; h: number; emb: string | null; exemplars: ArrayBuffer | number[] | null }>()
-  ).results
-  const exOf = new Map<number, Float32Array[]>()
-  const fit = (r: (typeof rows)[number]) => {
-    if (!exOf.has(r.person_id)) exOf.set(r.person_id, unpackVecs(r.exemplars))
-    const v = r.emb ? decodeVec(hexToBytes(r.emb)) : null
-    return (r.src === 'user' ? 10 : 0) + (v ? simToPerson(v, exOf.get(r.person_id)!) : -1)
-  }
-  const drop: { id: number; person: number }[] = []
-  const photos = new Set<string>()
-  for (let i = 0; i < rows.length; ) {
-    let j = i
-    while (j < rows.length && rows[j].asset_id === rows[i].asset_id && rows[j].person_id === rows[i].person_id) j++
-    const keep: typeof rows = []
-    for (const f of rows.slice(i, j).sort((a, b) => fit(b) - fit(a))) {
-      if (keep.some((k) => sameFace(k, f))) continue // 重复框:dedupe 去掉
-      if (keep.length && f.src !== 'user') {
-        drop.push({ id: f.id, person: f.person_id })
-        photos.add(f.asset_id)
-      } else keep.push(f)
-    }
-    i = j
-  }
-  const people = [...new Set(drop.map((d) => d.person))]
-  const apply = c.req.query('apply') === '1'
-  if (apply && drop.length) {
-    for (let i = 0; i < drop.length; i += 500) {
-      const part = JSON.stringify(drop.slice(i, i + 500).map((d) => [d.id, d.person]))
-      await db.batch([
-        db.prepare(`INSERT INTO face_rejects (face_id, person_id) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1) WHERE true ON CONFLICT DO NOTHING`).bind(part),
-        db.prepare(`UPDATE faces SET person_id = NULL, suggest_id = NULL WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))`).bind(part),
-      ])
-    }
-    await recountPhotos(db, people)
-  }
-  const byPerson = Object.fromEntries(people.map((p) => [p, drop.filter((d) => d.person === p).length]))
-  return c.json({ success: true, faces: drop.length, photos: photos.size, byPerson, applied: apply })
 })
 
 /** 这些照片里不是他(Not This Person / 检查此人里点掉的):他在这些照片里的脸不再归他,记进 face_rejects。body: { id, assets?: 照片 id[], faces?: 脸 id[] } */
@@ -3055,111 +2916,11 @@ app.put('/api/assets/location', async (c) => {
   }
 })
 
-// 给还没读过封面时间的 Live 图补上 still_ms(读原 MOV 的 moov,不读整个视频)。参数 limit=这次处理几张(默认 40),
-// 返回 remaining=还剩几张,反复调用直到 0
-app.post('/api/admin/still', async (c) => {
-  try {
-    const db = c.env.photogallery_d1
-    const bucket = c.env.R2_BUCKET
-    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || 40, 1), 100)
-    const { results } = await db
-      .prepare("SELECT id, key_video FROM assets WHERE kind = 'live' AND still_ms IS NULL AND key_video IS NOT NULL ORDER BY taken_at DESC LIMIT ?1")
-      .bind(limit)
-      .all<{ id: string; key_video: string }>()
-    let found = 0
-    const updates = await Promise.all(
-      results.map(async (r) => {
-        let ms = -1
-        try {
-          const head = await bucket.head(r.key_video)
-          if (!head) return null // 原文件不在(比如本地开发的空 R2):不写,免得把线上数据库记成"没有"
-          const probe = await probeVideo(bucket, r.key_video, head.size)
-          if (probe?.stillMs != null) {
-            ms = probe.stillMs
-            found++
-          }
-        } catch (e) {
-          console.warn(`[读封面时间失败] ${r.id}`, e)
-          return null // 这次没读成,下次再试
-        }
-        return db.prepare('UPDATE assets SET still_ms = ?2 WHERE id = ?1').bind(r.id, ms)
-      }),
-    )
-    const stmts = updates.filter((u): u is D1PreparedStatement => !!u)
-    if (stmts.length) await db.batch(stmts)
-    const left = await db.prepare("SELECT COUNT(*) AS n FROM assets WHERE kind = 'live' AND still_ms IS NULL AND key_video IS NOT NULL").first<{ n: number }>()
-    return c.json({ success: true, processed: stmts.length, found, remaining: left?.n ?? 0 })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
 // 手动给还没有地点、但有 GPS 的照片投递地点解析任务。参数 limit=最多投递几张
 app.post('/api/admin/regeo', async (c) => {
   try {
     const limit = parseInt(c.req.query('limit') ?? '') || CONFIG.GEO_DAILY_LIMIT
     return c.json({ success: true, totalSent: await queuePendingGeo(c.env, limit) })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
-// 给已经有地点、还没查过"所在区域"的照片补上 area(按地图坐标查)。after=上次返回的 last(按 id 往后),limit=这次处理几张(默认 20)。
-// 查过但没有区域的写 area = ''(normalizeLocation 读的时候会丢掉空字符串),下次不再查。返回 last 为 null 表示处理完了
-app.post('/api/admin/area', async (c) => {
-  try {
-    const db = c.env.photogallery_d1
-    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || 20, 1), 60)
-    const after = c.req.query('after') ?? ''
-    const all = c.req.query('all') === '1' // 规则改了:全部重查(之后再调 /api/admin/area/vote)
-    const empty = c.req.query('empty') === '1' // 只重查没有区域的(上次查询失败的会落在这里)
-    const { results } = await db
-      .prepare(`SELECT id, geo_lat, geo_lon FROM assets WHERE geo_lat IS NOT NULL AND geo_lon IS NOT NULL AND id > ?1
-          AND json_valid(location) AND location != '{}' AND (?3 = 1 OR json_type(location, '$.area') IS NULL OR (?4 = 1 AND json_extract(location, '$.area') = '')) ORDER BY id LIMIT ?2`)
-      .bind(after, limit, all ? 1 : 0, empty ? 1 : 0)
-      .all<{ id: string; geo_lat: number; geo_lon: number }>()
-    let found = 0
-    let failed = 0
-    const stmts: D1PreparedStatement[] = []
-    for (const r of results) {
-      const area = await findArea(r.geo_lat, r.geo_lon)
-      if (area === undefined) {
-        failed++ // 服务出错:不写,下次再查
-        continue
-      }
-      if (area) found++
-      stmts.push(db.prepare("UPDATE assets SET location = json_set(location, '$.area', ?2) WHERE id = ?1").bind(r.id, area ?? ''))
-    }
-    if (stmts.length) await db.batch(stmts)
-    return c.json({ success: true, processed: results.length, found, failed, last: results.length === limit ? results[results.length - 1].id : null })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
-// 全部照片按 k 近邻重新投一次所在区域(用 /api/admin/area 查到的各自结果),只写有变化的。
-// 刚用 all=1 重查完之后调一次;平时新照片入库、改地点时已经各自投过票
-app.post('/api/admin/area/vote', async (c) => {
-  try {
-    const db = c.env.photogallery_d1
-    const { results } = await db
-      .prepare(`SELECT id, geo_lat AS lat, geo_lon AS lon, json_extract(location, '$.area') AS area FROM assets INDEXED BY idx_assets_geo
-          WHERE geo_lat IS NOT NULL AND json_type(location, '$.area') = 'text'`)
-      .all<{ id: string; lat: number; lon: number; area: string }>()
-    const changes: { id: string; area: string }[] = []
-    for (const r of results) {
-      const near = results
-        .filter((q) => q.id !== r.id)
-        .map((q) => ({ area: q.area, m: meters(r, q) }))
-        .filter((q) => q.m <= CONFIG.AREA_NEAR_M)
-        .sort((a, b) => a.m - b.m)
-        .slice(0, CONFIG.AREA_NEIGHBORS)
-      const area = voteArea(r.area, near.map((q) => q.area))
-      if (area !== r.area) changes.push({ id: r.id, area })
-    }
-    const stmts = changes.map((ch) => db.prepare("UPDATE assets SET location = json_set(location, '$.area', ?2) WHERE id = ?1").bind(ch.id, ch.area))
-    for (let i = 0; i < stmts.length; i += 100) await db.batch(stmts.slice(i, i + 100))
-    return c.json({ success: true, total: results.length, changed: changes.length })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
