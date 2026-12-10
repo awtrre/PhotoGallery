@@ -12,7 +12,7 @@ import { UploadButton, UploadPanel } from './components/UploadMenu'
 import { useUploader } from './hooks/useUploader'
 import Header from './components/common/Header'
 import { blockEdgeBack } from './components/common/edgeBack'
-import CollectionsPage from './components/collections/CollectionsPage'
+import CollectionsPage, { type AlbumRequest } from './components/collections/CollectionsPage'
 import { formatRange, itemsLabel } from './lib/format'
 import type { Item, TimelineSource } from './api/types'
 
@@ -184,7 +184,9 @@ export default function Shell() {
   }, [focusId, photos.placedFocus, photos.error])
 
   // 查看器里点"所在相册"→ 切到 Collections 并打开那个相册
-  const [albumRequest, setAlbumRequest] = useState<string | null>(null)
+  const [albumRequest, setAlbumRequest] = useState<string | AlbumRequest | null>(null)
+  // 搜索页里点开集合前在哪个标签页:集合在 Collections 里打开(盖在搜索页上面),关掉回到搜索页时切回去
+  const searchTab = useRef<Tab | null>(null)
   const total = photos.total
 
   // 网格当前可见照片的日期范围;null = 在最顶部,这时副标题显示总数
@@ -230,7 +232,21 @@ export default function Shell() {
         </div>
 
         {/* Collections:相册集页(自带标题栏) */}
-        <CollectionsPage active={tab === 'collections'} onHideTabs={setTabsHidden} openAlbum={albumRequest} onOpenAlbumHandled={() => setAlbumRequest(null)} onShowInLibrary={showInLibrary} />
+        <CollectionsPage active={tab === 'collections'} onHideTabs={setTabsHidden} openAlbum={albumRequest}
+          onOpenAlbumHandled={() => setAlbumRequest(null)}
+          // 从搜索页打开的集合里 Show in All Photos:搜索页也关掉,才看得到 Library
+          onShowInLibrary={(item, then) => showInLibrary(item, () => {
+            if (searchTab.current) {
+              searchTab.current = null
+              setSearching(false)
+            }
+            then?.()
+          })}
+          onSearchDone={() => {
+            if (searchTab.current) setTab(searchTab.current)
+            searchTab.current = null
+          }}
+        />
 
         {/* 标题栏:固定在最顶端,不随内容滚动 */}
         {tab === 'library' && (
@@ -329,9 +345,10 @@ export default function Shell() {
             onClose={() => setSearching(false)}
             onOpenPhoto={() => {}}
             onShowInLibrary={(item) => showInLibrary(item, () => setSearching(false))}
-            onOpenCollection={(id) => {
-              setSearching(false)
-              setAlbumRequest(id)
+            onOpenCollection={(id, from, face) => {
+              // 搜索页留着:集合盖在它上面打开,关掉后回到搜索页
+              searchTab.current = tab
+              setAlbumRequest({ id, from, search: true, tile: face.id, cover: face.cover })
               setTab('collections')
             }}
           />

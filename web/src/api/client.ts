@@ -1,6 +1,6 @@
 import { notifyAuthRequired } from './auth'
 import { enqueue, outboxIdle, setOutboxSender, writeSeq, wroteRecently } from './outbox'
-import type { AlbumList, Bucket, Highlights, Item, TimelineSource, AlbumPhotoPage, AlbumPhotoQuery, AlbumSort, Location, MapItem, Pin, PhotoDetail, PhotoPage, PhotoQuery, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
+import type { AlbumList, AlbumSummary, Bucket, Highlights, Item, TimelineSource, AlbumPhotoPage, AlbumPhotoQuery, AlbumSort, Location, MapItem, Pin, PhotoDetail, PhotoPage, PhotoQuery, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -142,6 +142,8 @@ export const api = {
   featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
   highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
   collectionCounts: () => request<{ counts: Record<string, number> }>('/api/collections/counts'),
+  /** 固定入口(videos、favorites、map……)的封面,不管固定没固定 */
+  collectionCovers: (ids: string[]) => request<{ covers: Record<string, AlbumSummary['cover']> }>(`/api/collections/covers?ids=${ids.map(encodeURIComponent).join(',')}`),
   /** 照片分析(见 analysis/):进度、待分析的照片、上报结果 */
   analysisStatus: () => request<{ total: number; pending: number; clipModel: string; faceModel: string }>('/api/analysis/status'),
   /** cursor:上一批返回的 next;返回的 next 为 null 表示找完了 */

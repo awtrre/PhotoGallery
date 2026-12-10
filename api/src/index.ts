@@ -3544,6 +3544,24 @@ app.put('/api/collections/layout', async (c) => {
   }
 })
 
+// 几个固定入口(Media Types / Utilities 的各项、地图……)的封面,不管固定没固定:搜索页的 Collections 结果用。
+// ?ids=videos,favorites,map …(最多 20 个,People 不在内);固定过、自己选过封面的用那张,和 Pinned 里一样
+app.get('/api/collections/covers', async (c) => {
+  const ids = [...new Set((c.req.query('ids') ?? '').split(',').filter((id) => PIN_COVER[id] && id !== 'people'))].slice(0, 20)
+  if (!ids.length) return c.json({ success: true, covers: {} })
+  const db = c.env.photogallery_d1
+  try {
+    const { results: own } = await db.prepare('SELECT id, cover_id FROM pins WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(ids)).all<{ id: string; cover_id: string | null }>()
+    const chosen = new Map(own.map((r) => [r.id, r.cover_id]))
+    const res = await db.batch(ids.map((id) => db.prepare(PIN_COVER[id].sql).bind(...(PIN_WHERE[id] ? [chosen.get(id) ?? null] : []), ...PIN_COVER[id].args)))
+    const covers = Object.fromEntries(ids.map((id, i) => [id, coverOf((res[i].results as { id?: string | null }[])[0]?.id ?? null)]))
+    c.header('Cache-Control', 'private, max-age=60')
+    return c.json({ success: true, covers })
+  } catch (error) {
+    return c.json({ success: false, error: String(error) }, 500)
+  }
+})
+
 app.get('/api/pins', async (c) => {
   try {
     return c.json({ success: true, pins: await readPins(c.env.photogallery_d1) })

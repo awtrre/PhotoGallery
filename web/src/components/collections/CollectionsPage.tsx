@@ -30,6 +30,7 @@ import AlbumContextMenu, { type CtxTarget } from './albums/AlbumContextMenu'
 import AlbumDetail from './albums/AlbumDetail'
 import AlbumEditSheet, { type EditMode } from './albums/AlbumEditSheet'
 import AlbumTile, { type OpenFrom, type TileSize } from './albums/AlbumTile'
+import { TileRow } from './albums/TileRow'
 import AlbumsPage from './albums/AlbumsPage'
 import type { AlbumsView } from './albums/AlbumsMenu'
 import CollectionsMenu, { type SizeMode } from './home/CollectionsMenu'
@@ -61,6 +62,19 @@ const isPillOrder = (v: unknown): v is Partial<Record<'media' | 'utilities', str
 const isSize = (v: unknown): v is SizeMode => v === 'featured' || v === 'small' || v === 'medium'
 const isSort = (v: unknown): v is AlbumSort => v === 'modified' || v === 'name'
 const isView = (v: unknown): v is AlbumsView => v === 'grid' || v === 'list'
+
+/** 外面要求打开的集合:相册 id、person:id、trip:id、memory:id、pill:名字;from = 点的封面在屏幕上的位置;search = 从搜索页点的(盖在搜索页上面,关掉回到搜索页) */
+export type AlbumRequest = { id: string; from?: OpenFrom | null; search?: boolean; /** 点的那张封面的 data-album-tile(不传 = id) */ tile?: string; /** 那张封面的图(搜索页里 Media Types / Utilities 的封面):放大 / 缩回时盖着的就是它 */ cover?: AlbumSummary['cover'] }
+
+/** layer 里这个集合露在屏幕上的封面(data-album-tile):相册页缩回去的位置 */
+function tileRect(layer: ParentNode | null, id: string): OpenFrom | null {
+  for (const el of Array.from(layer?.querySelectorAll<HTMLElement>(`[data-album-tile="${CSS.escape(id)}"]`) ?? [])) {
+    if (el.closest('.invisible')) continue
+    const r = el.getBoundingClientRect()
+    if (r.width && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return { rect: r, radius: Number(el.dataset.radius) || 20, font: Number(el.dataset.font) || undefined }
+  }
+  return null
+}
 
 function useStored<T>(key: string, init: T, valid: (v: unknown) => v is T): [T, (v: T) => void] {
   const [value, setValue] = useState<T>(() => {
@@ -109,12 +123,15 @@ export default function CollectionsPage({
   onOpenAlbumHandled,
   onShowInLibrary,
   onHideTabs,
+  onSearchDone,
 }: {
   active: boolean
   /** People 页的选择模式里盖住底下的 Library / Collections(6.9) */
   onHideTabs?: (hide: boolean) => void
   /** 外面(查看器里点"所在相册"、搜索页的 Collections 结果)要求打开:相册 id、person:id、trip:id、memory:id、pill:名字;打开后调用 onOpenAlbumHandled */
-  openAlbum?: string | null
+  openAlbum?: string | AlbumRequest | null
+  /** 从搜索页打开的页面都关掉了(搜索页又露出来) */
+  onSearchDone?: () => void
   onOpenAlbumHandled?: () => void
   /** 相册里长按照片 → Show in All Photos:去 Library 的瀑布流里显示这张 */
   onShowInLibrary?: (item: Item, then?: () => void) => void
@@ -202,6 +219,9 @@ export default function CollectionsPage({
   const [albumFrom, setAlbumFrom] = useState<OpenFrom | null>(null)
   // 打开时点的是哪个封面(data-album-tile):返回时缩回这一张。Pinned 里的相册和 Albums 一排里的同一个相册是两张不同的封面
   const [openTile, setOpenTile] = useState<string | null>(null)
+  // 这次是从搜索页打开的:页面盖在搜索页上面(above),关掉时缩回搜索结果里的那一格,都关掉后回到搜索页
+  const [fromSearch, setFromSearch] = useState(false)
+  const searchSeen = useRef(false) // 打开的页面已经出来过(人物要先取列表,刚请求时还什么都没开)
   const openAlbumAt = (a: AlbumSummary, from: OpenFrom | null, tile = a.id) => {
     setAlbumFrom(from)
     setOpenTile(tile)
@@ -380,17 +400,22 @@ export default function CollectionsPage({
     setSpecial({ key: `person:${p.id}`, album: { ...personFace(p), id: 'person' }, lock: { query: { person: p.id } }, tile })
   }
   /** 查看器里点"所在相册"(相册 id)或人物头像的 All Photos(person:人物 id):相册照旧打开;人物打开他的页面,人物列表里还没有就先取一次 */
-  const openById = (id: string) => {
+  const openById = (id: string, from: OpenFrom | null = null, tile?: string, cover?: AlbumSummary['cover']) => {
     // 搜索页 Collections 结果:旅行、回忆、Media Types / Utilities 的一项(pill:名字),和在 Collections 里点开一样
-    if (id.startsWith('trip:')) return openTrip({ id } as AlbumSummary, null)
-    if (id.startsWith('memory:')) return openMemory({ id } as AlbumSummary, null)
-    if (id.startsWith('pill:')) return openPill(id.slice(5))
-    if (!id.startsWith('person:')) return setAlbumId(id)
+    if (id.startsWith('trip:')) return openTrip({ id } as AlbumSummary, from)
+    if (id.startsWith('memory:')) return openMemory({ id } as AlbumSummary, from)
+    if (id.startsWith('pill:')) return openPill(id.slice(5), from, tile, cover ?? null)
+    if (!id.startsWith('person:')) {
+      setAlbumFrom(from)
+      setOpenTile(id)
+      return setAlbumId(id)
+    }
     const go = (list: Person[]) => {
       const p = list.find((x) => `person:${x.id}` === id)
       if (!p) return
       setAlbumId(null)
       setPinOpen(null)
+      setAlbumFrom(from)
       setSpecial({ key: id, album: { ...personFace(p), id: 'person' }, lock: { query: { person: p.id } }, tile: id })
     }
     if (personOf(id)) go(peopleList)
@@ -519,28 +544,28 @@ export default function CollectionsPage({
   }
   /** 点 Media Types / Utilities 的长条(或列表页里的一行):地图打开地图页,其余是智能集合;都从这一条放大出来,返回时缩回去 */
   // 规则:点的东西有封面图(Pinned 里的封面、相册、精选、某一天)就从封面放大弹出来;没有封面图的(长条、列表里的一行)从右边滑进来、往右滑出去
-  const openPill = (label: string) => {
+  // 搜索页里的 Media Types / Utilities 是带封面图的(from、tile、cover 都传):和封面一样放大弹出来
+  const openPill = (label: string, from: OpenFrom | null = null, tile = pillTile(label), cover: AlbumSummary['cover'] = null) => {
     const id = PILL_PIN[label]
     if (id === 'map') {
-      setMapZoom({ from: null, tile: pillTile(label) })
+      setMapZoom({ from, tile, coverId: cover?.id ?? null })
       return setMapOpen(true)
     }
     if (!id || !isSmart(id)) return
-    setAlbumFrom(null)
-    setOpenTile(pillTile(label))
+    setAlbumFrom(from)
+    setOpenTile(tile)
+    setPillCover(cover)
     setPinOpen(id)
   }
+  const [pillCover, setPillCover] = useState<AlbumSummary['cover']>(null)
   /** 返回时相册页缩回去的位置:当前露出来的那一页(所有相册集页 / 首页)上这个相册的封面,在屏幕里才用 */
   const returnRect = (id: string, closing?: 'albums' | 'pills' | 'list'): OpenFrom | null => {
+    // 从搜索页打开的:底下露出来的是搜索页,只在搜索结果里找(Collections 首页在搜索页下面,看不见)
+    if (fromSearch) return tileRect(document.querySelector('[data-search-results]'), id)
     // 只在最上面露出来的那一页里找:所有相册集页开着就在它里面找,Pinned 页开着就在它里面找,否则在首页找
     // closing:正在关的就是这一页(从 Pinned 的封面放大出来的所有相册集页 / 列表页 / People、Trips 这些列表页),在它下面那一页里找
     const layer = (showAlbums && closing !== 'albums' && document.querySelector('[data-layer="albums"]')) || (closing !== 'list' && ((showDays && document.querySelector('[data-layer="days"]')) || (showMemories && document.querySelector('[data-layer="memories"]')) || (showTrips && document.querySelector('[data-layer="trips"]')) || (showPeople && document.querySelector('[data-layer="people"]')))) || (showPinned && document.querySelector('[data-layer="pinned"]')) || (pillList && closing !== 'pills' && document.querySelector('[data-layer="pills"]')) || document
-    for (const el of Array.from(layer.querySelectorAll<HTMLElement>(`[data-album-tile="${CSS.escape(id)}"]`))) {
-      if (el.closest('.invisible')) continue
-      const r = el.getBoundingClientRect()
-      if (r.width && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return { rect: r, radius: Number(el.dataset.radius) || 20, font: Number(el.dataset.font) || undefined }
-    }
-    return null
+    return tileRect(layer, id)
   }
   const [ctx, setCtx] = useState<CtxTarget | null>(null)
   const [sheet, setSheet] = useState<EditMode | null>(null)
@@ -552,14 +577,28 @@ export default function CollectionsPage({
 
   useEffect(() => {
     if (!openAlbum) return
+    const req = typeof openAlbum === 'string' ? { id: openAlbum } : openAlbum
     // eslint-disable-next-line react-hooks/set-state-in-effect -- 消费父组件命令式 openAlbum 并回调 onOpenAlbumHandled
     setAlbumFrom(null)
     setOpenTile(null)
     setPinOpen(null)
-    openById(openAlbum)
+    setFromSearch(!!req.search)
+    searchSeen.current = false
+    openById(req.id, req.from ?? null, req.tile, req.cover)
     onOpenAlbumHandled?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openAlbum])
+  // 从搜索页打开的那一页(以及在里面接着点开的)都关掉了:告诉 App 搜索页又露出来了
+  const anyOpen = !!(albumId || pinOpen || special || mapOpen)
+  useEffect(() => {
+    if (!fromSearch) return
+    if (anyOpen) searchSeen.current = true
+    else if (searchSeen.current) {
+      setFromSearch(false)
+      onSearchDone?.()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fromSearch, anyOpen])
 
   useEffect(() => {
     if (!toast) return
@@ -665,14 +704,14 @@ export default function CollectionsPage({
       return (
         <PillGrid
           pills={pillsOf(id as 'media' | 'utilities')}
-          onOpen={openPill}
+          onOpen={(label) => openPill(label)}
           onLongPress={(p, from) => setCtx({ album: { id: pillTile(p.label), name: p.label, count: 0, createdAt: 0, updatedAt: 0, cover: null }, rect: from.rect, radius: from.radius, font: 0, pill: <PillFace pill={p} /> })}
         />
       )
     // Featured Photos:精选队列最新的一排照片,点照片进查看器;点标题进整个精选网格
     if (id === 'featured' && highlights?.featured.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {highlights.featured.map((it) => {
             const face: AlbumSummary = { id: `featured:${it.id}`, name: '', count: 0, createdAt: 0, updatedAt: 0, cover: { id: it.id, thumb: it.thumb } }
             return (
@@ -687,61 +726,55 @@ export default function CollectionsPage({
               </div>
             )
           })}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     // Memories:一条回忆一张(标题,下面一行是日期 / 年份)
     if (id === 'memories' && memoryFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {memoryFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openMemory(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     // Recent Days:每天一张(标题 Today / Yesterday / 星期几 / 日期,下面一行是地点或标签),点进去是那一天的全部照片
     if (id === 'recent' && highlights?.days.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {dayFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openDay(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     // People:一个人一张(封面是人脸附近裁出来的一块,下面是名字)
     if (id === 'people' && peopleFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {peopleFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openPerson(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     // Trips:一次旅行一张(标题是目的地,下面一行是日期范围)
     if (id === 'trips' && tripFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {tripFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openTrip(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     if (def.kind === 'empty' && id !== 'pinned') return <EmptyCard icon={def.icon} heading={def.heading} text={def.text} />
     if (def.kind === 'empty') {
       // Pinned:没有固定任何集合时才是空状态卡片
       if (pins.pins.length === 0) return pins.loaded ? <EmptyCard icon={def.icon} heading={def.heading} text={def.text} /> : null
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <TileRow>
           {pins.pins.map((p) => {
             const face = pinFace(p)
             return <AlbumTile key={p.id} album={face} size={tileSize(index)} onOpen={(from) => openFace(face, from)} onLongPress={(info) => onLong(face, info)} />
           })}
-          <span className="w-3 shrink-0" />
-        </div>
+        </TileRow>
       )
     }
     // Albums
@@ -757,12 +790,11 @@ export default function CollectionsPage({
     if (albums.loaded && albums.albums.length === 0)
       return <EmptyCard icon={<PhotoIcon size={40} />} heading="No Albums" text="Tap Albums, then the plus button, to create your first album." />
     return (
-      <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+      <TileRow>
         {albums.albums.map((a) => (
           <AlbumTile key={a.id} album={a} size={tileSize(index)} onOpen={(from) => openAlbumAt(a, from)} onLongPress={(info) => onLong(a, info)} />
         ))}
-        <span className="w-3 shrink-0" />
-      </div>
+      </TileRow>
     )
   }
 
@@ -878,7 +910,7 @@ export default function CollectionsPage({
           title={SECTIONS[pillList].title}
           pills={pillsOf(pillList)}
           onBack={() => setPillList(null)}
-          onOpen={openPill}
+          onOpen={(label) => openPill(label)}
           onReorder={(labels) => setPillOrder({ ...pillOrder, [pillList]: labels })}
           onReset={() => setPillOrder({ ...pillOrder, [pillList]: undefined })}
           covered={!!pinOpen || mapOpen}
@@ -921,6 +953,7 @@ export default function CollectionsPage({
         <AlbumDetail
           key={current.id}
           visible={active}
+          above={fromSearch}
           album={current}
           version={version}
           from={albumFrom}
@@ -948,8 +981,9 @@ export default function CollectionsPage({
         <AlbumDetail
           key={smartPin.id}
           visible={active}
+          above={fromSearch}
           // 从长条点进来的:进出场时盖着的是长条的灰底,不是 Pinned 里的封面图
-          album={openTile?.startsWith('pill:') ? { ...pinFace(smartPin), cover: null } : pinFace(smartPin)}
+          album={openTile?.startsWith('pill:') ? { ...pinFace(smartPin), cover: null } : openTile?.startsWith('search:pill:') ? { ...pinFace(smartPin), cover: pillCover } : pinFace(smartPin)}
           smart={SMART[smartPin.id].lock}
           tile={openTile ?? smartPin.id}
           version={version}
@@ -977,6 +1011,7 @@ export default function CollectionsPage({
         <AlbumDetail
           key={special.key}
           visible={active}
+          above={fromSearch}
           album={special.album}
           smart={special.lock}
           showArchive={false}

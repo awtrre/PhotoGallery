@@ -53,6 +53,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
  */
 export default function AlbumDetail({
   visible = true,
+  above = false,
   album,
   smart,
   showArchive = true,
@@ -104,6 +105,8 @@ export default function AlbumDetail({
   onShowInLibrary?: (item: Item, then?: () => void) => void
   /** Collections 标签页正在显示(切到 Library 时相册还开着、只是看不见) */
   visible?: boolean
+  /** 从搜索页打开的:盖在搜索页(z-40)上面 */
+  above?: boolean
 }) {
   const addedSort = !smart || smart.collection === 'favorite' || smart.collection === 'archive'
   // 排序每个相册 / 智能集合各记各的(智能集合的 album.id 就是 favorites、videos……)
@@ -327,11 +330,11 @@ export default function AlbumDetail({
   return (
     <>
     {/* 相册页后面的模糊底:打开时盖住相册集页,返回 / 右滑时渐渐淡掉(照查看器回瀑布流),平时藏着 */}
-    <div ref={trVeil} className="pointer-events-none fixed inset-0 z-[34] bg-white/55 backdrop-blur-2xl dark:bg-black/55" style={{ opacity: 0, visibility: 'hidden' }} />
+    <div ref={trVeil} className={`pointer-events-none fixed inset-0 ${above ? 'z-[41]' : 'z-[34]'} bg-white/55 backdrop-blur-2xl dark:bg-black/55`} style={{ opacity: 0, visibility: 'hidden' }} />
     {/* 外层(进出场动画的 root)铺满全屏当不透明底,内容跟着可视区域走:搜索时弹出键盘,搜索栏在键盘上方,缝里也不会透出后面的页面(见 KeyboardSafe) */}
     <ViewportLayer
       layerRef={trRoot}
-      className="z-[35] bg-white dark:bg-black"
+      className={`${above ? 'z-[42]' : 'z-[35]'} bg-white dark:bg-black`}
       style={GRID_VARS}
       backdrop={
         <>

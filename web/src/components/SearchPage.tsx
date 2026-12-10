@@ -6,13 +6,14 @@ import { useTimeline, useViewerList } from '../hooks/useTimeline'
 import { useLibraryOptions, buildQuery } from '../hooks/useLibraryOptions'
 import { useTagSuggestions } from '../lib/tagSuggest'
 import { api } from '../api/client'
-import type { Item, TimelineSource } from '../api/types'
+import type { AlbumSummary, Item, TimelineSource } from '../api/types'
 import PhotoViewer from './viewer/PhotoViewer'
 import { usePhotoMenu } from './photoMenu/usePhotoMenu'
 import { softShadow } from './glassStyle'
 import ScrollBar from './common/ScrollBar'
 import { useSwipeBack } from './common/useSwipeBack'
 import SearchCollections from './SearchCollections'
+import type { OpenFrom } from './collections/albums/AlbumTile'
 import PillButton from './common/PillButton'
 import { BAR_BOTTOM, BAR_X, KB_DOCK, ViewportLayer } from './common/KeyboardSafe'
 
@@ -197,7 +198,7 @@ function PhotoResults({
   )
 }
 
-export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOpenCollection }: { onClose: () => void; onOpenPhoto?: React.ComponentProps<typeof PhotoGrid>['onOpen']; onShowInLibrary?: (item: Item) => void; /** Collections 结果里点了一个(相册 id / person:id / trip:id / memory:id / pill:名字) */ onOpenCollection?: (id: string) => void }) {
+export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOpenCollection }: { onClose: () => void; onOpenPhoto?: React.ComponentProps<typeof PhotoGrid>['onOpen']; onShowInLibrary?: (item: Item) => void; /** Collections 结果里点了一个(相册 id / person:id / trip:id / memory:id / pill:名字) */ onOpenCollection?: (id: string, from: OpenFrom | null, face: AlbumSummary) => void }) {
   const [scope, setScope] = useState<SearchScope>('photos')
   const [input, setInput] = useState('')
   const [q, setQ] = useState('')
@@ -324,7 +325,7 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
     <ViewportLayer layerRef={swipe.root} className="z-40 bg-white dark:bg-black" innerClassName="overflow-hidden" innerStyle={GRID_VARS}>
         {/* 结果区 */}
         {hasQuery && scope === 'collections' && (
-          <SearchCollections q={q} renderCount={(text) => <CountRow text={text} />} onOpen={(id) => (remember(q), onOpenCollection?.(id))} />
+          <SearchCollections q={q} renderCount={(text) => <CountRow text={text} />} onOpen={(id, from, face) => (remember(q), onOpenCollection?.(id, from, face))} />
         )}
         {hasQuery && scope === 'photos' && (
           <PhotoResults key={q} q={q} opts={opts} gridRef={gridRef} onColsChange={setCols} onCover={onCover} onEmpty={onEmpty} onOpen={(...args) => (remember(q), onOpenPhoto?.(...args))} onShowInLibrary={onShowInLibrary && ((item) => (remember(q), onShowInLibrary(item)))} />
