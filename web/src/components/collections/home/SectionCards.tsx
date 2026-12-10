@@ -21,9 +21,9 @@ export function EmptyCard({ icon, heading, text }: { icon: ReactNode; heading: s
 /** 横条每列 3 个,先排满一列再排下一列,多了往右横着滑(和苹果相册一样:一列占页宽 57.5%,右边露出下一列,停下时对齐到列);
  *  名字太长就截断("Screen Recor…")。尺寸量自苹果相册录屏:高 36、列间距 12、行间距 8、连续圆角半径 8。
  *  onPick(Pinned 的选集合页):能选的(canPick)点了就选,不能选的灰掉;picked = 已经固定了,右边打勾、点了没反应 */
-export function PillGrid({ pills, onPick, canPick, picked, onOpen, onLongPress }: { pills: Pill[]; onPick?: (label: string) => void; canPick?: (label: string) => boolean; picked?: (label: string) => boolean; onOpen?: (label: string, from: OpenFrom) => void; /** 长按长条:浮起来出菜单(Pin / Unpin) */ onLongPress?: (pill: Pill, from: OpenFrom) => void }) {
+export function PillGrid({ pills, onPick, canPick, picked, onOpen, onLongPress, pad = 'px-6' }: { pills: Pill[]; /** 左右边距(搜索页是 px-5) */ pad?: string; onPick?: (label: string) => void; canPick?: (label: string) => boolean; picked?: (label: string) => boolean; onOpen?: (label: string, from: OpenFrom) => void; /** 长按长条:浮起来出菜单(Pin / Unpin) */ onLongPress?: (pill: Pill, from: OpenFrom) => void }) {
   return (
-    <div data-hscroll className="grid grid-flow-col grid-rows-3 gap-x-3 gap-y-2 overflow-x-auto overscroll-x-contain px-6 [&::-webkit-scrollbar]:hidden" style={{ gridAutoColumns: '57.5cqw', scrollbarWidth: 'none' }}>
+    <div data-hscroll className={`grid grid-flow-col grid-rows-3 gap-x-3 gap-y-2 overflow-x-auto overscroll-x-contain ${pad} [&::-webkit-scrollbar]:hidden`} style={{ gridAutoColumns: '57.5cqw', scrollbarWidth: 'none' }}>
       {pills.map((p) => {
         const off = !!onPick && !canPick?.(p.label)
         const on = !!picked?.(p.label)

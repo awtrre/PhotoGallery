@@ -2,6 +2,7 @@ import { type CSSProperties, type ReactNode } from 'react'
 import { Glass } from 'konsta/react'
 import { softShadow } from '../../glassStyle'
 import { useEntered } from './useEntered'
+import { tapProps } from '../../common/tap'
 
 /** 玻璃菜单的外壳(和 FilterMenu 同一块玻璃):点外面收起,弹出时从 origin 长出来 */
 export function GlassMenu({ open, onClose, width = 250, style, origin, children, z = 40 }: { open: boolean; onClose: () => void; width?: number; style: CSSProperties; origin: string; children: ReactNode; /** 层级(盖在面板上面时调高) */ z?: number }) {
@@ -24,7 +25,7 @@ export function MenuRow({ label, icon, danger, onClick }: { label: string; icon?
   return (
     <button
       type="button"
-      onClick={onClick}
+      {...tapProps(onClick)} // 手指抬起就执行(iOS 有时不补 click,见 tap.ts)
       className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-[17px] active:bg-black/5 dark:active:bg-white/10 ${danger ? 'text-[#ff3b30]' : ''}`}
     >
       {icon && <span className="grid w-6 shrink-0 place-items-center">{icon}</span>}

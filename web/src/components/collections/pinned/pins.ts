@@ -9,7 +9,7 @@ export const PIN_ALBUM = 'album:'
 
 /** 智能集合(点进去 = 按条件现算的照片):筛选里始终勾着的那一项(lock),用户只能在它的基础上再筛。
  *  query = 筛选菜单里没有的条件,直接加进请求(大类、文档子类、自拍、最近查看);noSort = 顺序固定(最近查看按查看时间),菜单里不显示排序 */
-export type Lock = Pick<Partial<LibraryOptions>, 'collection' | 'types'> & { query?: Partial<PhotoQuery>; noSort?: boolean; /** 里面不会有截图(精选):菜单里不出现 Screenshots */ noScreenshots?: boolean }
+export type Lock = Pick<Partial<LibraryOptions>, 'collection' | 'types'> & { query?: Partial<PhotoQuery>; noSort?: boolean; /** 没选过排序时用哪个(默认 New;回忆按时间从旧到新) */ defaultSort?: 'new' | 'old'; /** 里面不会有截图(精选):菜单里不出现 Screenshots */ noScreenshots?: boolean }
 export type SmartId =
   | 'favorites' | 'videos' | 'screenshots' | 'live' | 'archive'
   | 'selfies' | 'screenRecordings' | 'documents' | 'receipts' | 'handwriting' | 'illustrations' | 'qrCodes' | 'recentlyViewed'

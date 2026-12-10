@@ -3,6 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- Safari 的标签页图标要 PNG(只给 SVG 时显示的是旧的 / 默认的) -->
+    <link rel="icon" type="image/png" sizes="180x180" href="/apple-touch-icon.png" />
+    <!-- 主屏图标:浅色模式浅灰底、深色模式黑底(iOS 在"添加到主屏幕"那一刻按当时的模式选一张) -->
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" media="(prefers-color-scheme: light)" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon-dark.png" media="(prefers-color-scheme: dark)" />
     <!-- viewport-fit=cover:让页面铺满刘海/底部横条区域,配合 safe-area 变量使用;禁止缩放交给 app 自己的双指手势 -->
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <!-- 添加到主屏后以独立 App 形式打开,没有 Safari 地址栏 -->
@@ -14,6 +19,11 @@
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <meta name="color-scheme" content="light dark" />
+    <!-- 脚本和样式到之前的底色:不写的话深色模式下是浏览器默认的深灰,打开时黑 → 灰 → 黑闪一下(之后由 systemBars.ts 接管) -->
+    <style>
+      html, body { background: #fff; }
+      @media (prefers-color-scheme: dark) { html, body { background: #000; } }
+    </style>
     <title>Photos</title>
   </head>
   <body>

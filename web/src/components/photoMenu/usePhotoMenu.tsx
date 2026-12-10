@@ -1,5 +1,7 @@
 import { useCallback, useState, type ReactNode } from 'react'
 import { api } from '../../api/client'
+import { patchAlbumEverywhere } from '../../hooks/useAlbums'
+import { broadcastItems } from '../../lib/itemEvents'
 import { flagChanges } from '../../lib/flags'
 import type { Item } from '../../api/types'
 import { ConfirmSheet, Toast } from '../collections/shared/Overlays'
@@ -14,7 +16,7 @@ type Config = {
   /** 收藏 / 归档成功后:页面要更新自己的列表(Library 里归档的照片还要从列表里拿掉) */
   onChanged?: (item: Item, changes: Partial<Item>) => void
   /** 在相册里面长按才传:这个相册、移出之后和换封面之后页面要做的事 */
-  album?: { id: string; onRemoved: (item: Item) => void; onKeyChanged: () => void }
+  album?: { id: string; onRemoved: (item: Item) => void; /** 移出失败(界面已经先拿掉了):重新取一遍 */ onRemoveFailed?: () => void; onKeyChanged: () => void }
   /** 不是相册、也能"移出"的(精选):Remove from Album 那一行换成 label,点了做 run */
   remove?: { label: string; run: (item: Item) => Promise<unknown> }
   /** 智能集合(Pinned 里的 Favorites……)的 Make Key Photo:把这张设成封面(相册的走 album) */
@@ -55,8 +57,10 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
     const value = kind === 'favorite' ? !item.favorite : !item.archived
     const changes = flagChanges(kind, value)
     cfgRef.current.onChanged?.(item, changes)
+    broadcastItems([item], changes)
     ;(kind === 'favorite' ? api.favorite : api.archive)([item.id], value).catch((e) => {
       cfgRef.current.onChanged?.({ ...item, ...changes }, { favorite: item.favorite, archived: item.archived })
+      broadcastItems([{ ...item, ...changes }], { favorite: item.favorite, archived: item.archived })
       fail(e)
     })
   }
@@ -78,11 +82,23 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
       addToAlbum: () => setAdding(item),
       showInLibrary: c.onShowInLibrary && (() => latest().onShowInLibrary?.(item)),
       makeKey: c.album
-        ? () => void api.albumCover(c.album!.id, item.id).then(() => latest().album?.onKeyChanged(), fail)
+        ? () => {
+            patchAlbumEverywhere(c.album!.id, { cover: { id: item.id, thumb: item.thumb } }) // 先换上,后台存
+            void api.albumCover(c.album!.id, item.id).then(() => latest().album?.onKeyChanged(), fail)
+          }
         : c.onMakeKey && (() => void latest().onMakeKey?.(item).catch(fail)),
       removeFromAlbum: (c.album || c.remove) && (() => {
         const label = c.album ? 'Remove from Album' : c.remove!.label
-        const run = c.album ? () => void api.albumRemove(c.album!.id, [item.id]).then(() => latest().album?.onRemoved(item), fail) : () => void latest().remove?.run(item).catch(fail)
+        // 先在界面上拿掉,再请求;失败就提示,并让页面重新取一遍
+        const run = c.album
+          ? () => {
+              latest().album?.onRemoved(item)
+              api.albumRemove(c.album!.id, [item.id]).catch((e) => {
+                fail(e)
+                latest().album?.onRemoveFailed?.()
+              })
+            }
+          : () => void latest().remove?.run(item).catch(fail)
         setAsking({ label, title: `${label}?`, message: 'The photo stays in your library.', run })
       }),
       removeLabel: c.album ? undefined : c.remove?.label,
@@ -94,7 +110,7 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
       <PhotoContextMenu target={target} variant={cfg.variant} actions={actions} onClose={() => setTarget(null)} onOpen={cfg.onOpen && ((item, from) => cfgRef.current.onOpen?.(item, from))} onPick={cfg.onPick && ((item) => cfgRef.current.onPick?.(item))} />
       {adding && (
         <div className="fixed inset-0 z-[65]">
-          <AddToAlbumSheet photos={[adding]} onDone={() => cfgRef.current.onAlbumsChanged?.()} onClose={() => setAdding(null)} />
+          <AddToAlbumSheet photos={[adding]} onDone={() => cfgRef.current.onAlbumsChanged?.()} onError={fail} onClose={() => setAdding(null)} />
         </div>
       )}
       <ConfirmSheet

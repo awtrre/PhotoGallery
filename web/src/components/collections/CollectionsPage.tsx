@@ -5,8 +5,12 @@ import ScrollBar from '../common/ScrollBar'
 import { Chevron, Ellipsis, EyeSlashIcon, HeartIcon, EditSquareIcon, PhotoIcon, PinIcon, SelfieIcon, ThumbsDownIcon, TrashIcon, UnpinIcon } from '../icons'
 import { softShadow } from '../glassStyle'
 import { api } from '../../api/client'
+import { flagChanges } from '../../lib/flags'
+import { broadcastAlbumAdd, broadcastItems } from '../../lib/itemEvents'
 import type { AlbumSort, AlbumSummary, Item, Memory, Person, Trip } from '../../api/types'
 import { useAlbums } from '../../hooks/useAlbums'
+import { readJSON, writeJSON } from '../../lib/cache'
+import PillButton from '../common/PillButton'
 import { usePins } from '../../hooks/usePins'
 import type { Pin } from '../../api/types'
 import PinnedPage from './pinned/PinnedPage'
@@ -109,7 +113,7 @@ export default function CollectionsPage({
   active: boolean
   /** People 页的选择模式里盖住底下的 Library / Collections(6.9) */
   onHideTabs?: (hide: boolean) => void
-  /** 外面(比如查看器里点"所在相册")要求打开某个相册;打开后调用 onOpenAlbumHandled */
+  /** 外面(查看器里点"所在相册"、搜索页的 Collections 结果)要求打开:相册 id、person:id、trip:id、memory:id、pill:名字;打开后调用 onOpenAlbumHandled */
   openAlbum?: string | null
   onOpenAlbumHandled?: () => void
   /** 相册里长按照片 → Show in All Photos:去 Library 的瀑布流里显示这张 */
@@ -119,8 +123,40 @@ export default function CollectionsPage({
   const [albumSort, setAlbumSort] = useStored<AlbumSort>('albums.sort', 'modified', isSort)
   const [albumsView, setAlbumsView] = useStored<AlbumsView>('albums.view', 'grid', isView)
   const albums = useAlbums(active, albumSort)
-  const [order, setOrder] = useStored<SectionId[]>('collections.order', DEFAULT_ORDER, isOrder)
-  const [size, setSize] = useStored<SizeMode>('collections.size', 'featured', isSize)
+  // 栏的顺序和封面大小存在 D1(换设备也一样);本地那份是打开时先用的缓存。服务器上还没有的项,把本地改过的传上去
+  const [order, setOrderLocal] = useStored<SectionId[]>('collections.order', DEFAULT_ORDER, isOrder)
+  const [size, setSizeLocal] = useStored<SizeMode>('collections.size', 'featured', isSize)
+  const localLayout = useRef({ order, size })
+  useEffect(() => {
+    localLayout.current = { order, size }
+  }, [order, size])
+  useEffect(() => {
+    let gone = false
+    api
+      .collectionsLayout()
+      .then(({ layout }) => {
+        if (gone) return
+        const mine = localLayout.current
+        const up: { order?: string[]; size?: string } = {}
+        if (isOrder(layout.order)) setOrderLocal(layout.order)
+        else if (mine.order.join() !== DEFAULT_ORDER.join()) up.order = mine.order
+        if (isSize(layout.size)) setSizeLocal(layout.size)
+        else if (mine.size !== 'featured') up.size = mine.size
+        if (up.order || up.size) void api.setCollectionsLayout(up).catch(() => {})
+      })
+      .catch(() => {})
+    return () => {
+      gone = true
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const setOrder = (next: SectionId[]) => {
+    setOrderLocal(next)
+    void api.setCollectionsLayout({ order: next }).catch(() => {})
+  }
+  const setSize = (next: SizeMode) => {
+    setSizeLocal(next)
+    void api.setCollectionsLayout({ size: next }).catch(() => {})
+  }
   const [collapsed, setCollapsed] = useStored<SectionId[]>('collections.collapsed', [], isIdList)
 
   const pins = usePins(active)
@@ -188,7 +224,7 @@ export default function CollectionsPage({
   const removeFeatured = async (ids: string[]) => {
     dropFeatured(ids)
     try {
-      for (let i = 0; i < ids.length; i += 100) await api.featuredRemove(ids.slice(i, i + 100))
+      await api.featuredRemove(ids)
     } finally {
       void reloadHighlights()
     }
@@ -239,16 +275,18 @@ export default function CollectionsPage({
         if (pinnedItem(`trip:${id}`)) void pins.reload() // 固定的旅行:Pinned 里的名字、封面跟着变(删掉了就不再显示)
       })
   }
-  const decideTrip = (face: AlbumSummary, d: { trip: true; name: string; exclude: string[] } | { trip: false }) => {
+  const decideTrip = (face: AlbumSummary, d: { trip: true; name: string; exclude: string[]; cover?: Item } | { trip: false }) => {
     const id = face.id.slice(5)
     if (!d.trip) return void updateTrip(id, () => null, { status: 'hidden' })
-    void updateTrip(id, (t) => ({ ...t, status: 'trip', title: d.name, count: Math.max(0, t.count - d.exclude.length) }), { status: 'trip', title: d.name, ...(d.exclude.length ? { exclude: d.exclude } : {}) })
+    const c = d.cover && { id: d.cover.id, thumb: d.cover.thumb }
+    void updateTrip(id, (t) => ({ ...t, status: 'trip', title: d.name, ...(c ? { cover: c } : {}), count: Math.max(0, t.count - d.exclude.length) }), { status: 'trip', title: d.name, ...(d.exclude.length ? { exclude: d.exclude } : {}), ...(c ? { cover: c.id } : {}) })
   }
   /** 改旅行(Edit Name and Photos):名字没改就是空的;取消勾的照片移出这次旅行 */
   const [editingTrip, setEditingTrip] = useState<Trip | null>(null)
-  const editTrip = (t: Trip, name: string, exclude: string[]) => {
+  const editTrip = (t: Trip, name: string, exclude: string[], cover?: Item) => {
     if (name && special?.key === `trip:${t.id}`) setSpecial((sp) => sp && { ...sp, album: { ...sp.album, name } })
-    void updateTrip(t.id, (x) => ({ ...x, ...(name ? { title: name } : {}), count: Math.max(0, x.count - exclude.length) }), { ...(name ? { title: name } : {}), ...(exclude.length ? { exclude } : {}) })
+    const c = cover && { id: cover.id, thumb: cover.thumb }
+    void updateTrip(t.id, (x) => ({ ...x, ...(name ? { title: name } : {}), ...(c ? { cover: c } : {}), count: Math.max(0, x.count - exclude.length) }), { ...(name ? { title: name } : {}), ...(exclude.length ? { exclude } : {}), ...(c ? { cover: c.id } : {}) })
   }
   /** 旅行菜单:长按旅行封面(已确认的才有 Edit Name and Photos);旅行页的三个点是信息行(铅笔 = 同一个面板)加 Delete Trip */
   const tripMenu = (t: Trip) => [
@@ -272,8 +310,8 @@ export default function CollectionsPage({
     const m = memoryOf(face.id)
     if (!m) return
     setAlbumFrom(from)
-    // album.id 固定为 memory:各条回忆共用一份筛选设置;照片按时间从旧到新(有故事感,10.3),不给换排序
-    setSpecial({ key: `memory:${m.id}`, album: { ...memoryFace(m), id: 'memory' }, lock: { query: { memory: m.id, order: 'asc' }, noSort: true, noScreenshots: true }, tile })
+    // album.id 固定为 memory:各条回忆共用一份筛选设置(排序也是,选过就一直用);没选过时按时间从旧到新(有故事感,10.3),也能换成从新到旧
+    setSpecial({ key: `memory:${m.id}`, album: { ...memoryFace(m), id: 'memory' }, lock: { query: { memory: m.id }, defaultSort: 'old', noScreenshots: true }, tile })
   }
   /** 改一条回忆:先在本地改(删掉的马上消失、收藏马上出爱心),再发请求,最后按后端的重新取。Show Fewer 不删这条,只让以后同一个人 / 主题 / 类型少出 */
   const updateMemory = (m: Memory, body: Parameters<typeof api.memoryUpdate>[1]) => {
@@ -299,11 +337,19 @@ export default function CollectionsPage({
     { label: m.favorite ? 'Unfavorite' : 'Favorite', icon: <HeartIcon filled={m.favorite} />, run: () => void updateMemory(m, { favorite: !m.favorite }) },
     { label: 'Show Fewer Like This', icon: <ThumbsDownIcon />, run: () => void updateMemory(m, { fewer: true }).then(() => setToast('You’ll see fewer memories like this.')) },
     { label: 'Delete Memory', icon: <TrashIcon />, danger: true, divider: true, run: () => setDeletingMemory(m) },
-    pinRow(`memory:${m.id}`),
+    ...(longPress ? [pinRow(`memory:${m.id}`)] : []), // Pin / Unpin 只在长按封面的菜单里有,回忆页的三个点里没有
   ]
   // People(第 6 节,6.9):封面是浏览器从预览图里按人脸框裁的一块;点进去是有他的脸的照片
-  const [peopleData, setPeopleData] = useState<{ people: Person[] } | null>(null)
-  const reloadPeople = useCallback(() => api.people().then(setPeopleData).catch(() => {}), [])
+  // 和相册列表、Featured / Recent Days 一样:先显示本地缓存(封面地址也在里面,图在浏览器缓存里),再在后台静默更新
+  const [peopleData, setPeopleRaw] = useState<{ people: Person[] } | null>(() => readJSON<{ people: Person[] }>('people.cache'))
+  const setPeopleData = useCallback((v: { people: Person[] } | null | ((d: { people: Person[] } | null) => { people: Person[] } | null)) => {
+    setPeopleRaw((d) => {
+      const next = typeof v === 'function' ? v(d) : v
+      if (next) writeJSON('people.cache', next)
+      return next
+    })
+  }, [])
+  const reloadPeople = useCallback(() => api.people().then(setPeopleData).catch(() => {}), [setPeopleData])
   useEffect(() => {
     if (active) void reloadPeople()
   }, [active, reloadPeople])
@@ -335,6 +381,10 @@ export default function CollectionsPage({
   }
   /** 查看器里点"所在相册"(相册 id)或人物头像的 All Photos(person:人物 id):相册照旧打开;人物打开他的页面,人物列表里还没有就先取一次 */
   const openById = (id: string) => {
+    // 搜索页 Collections 结果:旅行、回忆、Media Types / Utilities 的一项(pill:名字),和在 Collections 里点开一样
+    if (id.startsWith('trip:')) return openTrip({ id } as AlbumSummary, null)
+    if (id.startsWith('memory:')) return openMemory({ id } as AlbumSummary, null)
+    if (id.startsWith('pill:')) return openPill(id.slice(5))
     if (!id.startsWith('person:')) return setAlbumId(id)
     const go = (list: Person[]) => {
       const p = list.find((x) => `person:${x.id}` === id)
@@ -373,7 +423,7 @@ export default function CollectionsPage({
     { label: p.visibility === 'favorite' ? 'Unfavorite' : 'Favorite', icon: <HeartIcon filled={p.visibility === 'favorite'} />, run: () => void updatePerson(p, { visibility: p.visibility === 'favorite' ? 'normal' : 'favorite' }) },
     ...(p.isMe || named ? [] : [{ label: 'This Is Me', icon: <SelfieIcon size={22} />, run: () => void updatePerson(p, { isMe: true }) }]),
     { label: 'Hide This Person', icon: <EyeSlashIcon />, danger: true, divider: true, run: () => setHidingPerson(p) },
-    pinRow(`person:${p.id}`),
+    ...(named ? [pinRow(`person:${p.id}`)] : []), // Pin / Unpin 只在长按封面的菜单里有,人物页的三个点里没有
   ]
   const [hidingPerson, setHidingPerson] = useState<Person | null>(null)
   const hidePerson = () => {
@@ -539,7 +589,7 @@ export default function CollectionsPage({
     const day = id.startsWith('day:') ? dayOf(id) : undefined
     savePins(insertPin(pins.pins, album ? { id, album } : person ? { id, person } : trip ? { id, trip } : memory ? { id, memory } : day ? { id, day } : { id, cover: null }))
   }
-  /** 菜单里的 Pin / Unpin 一行(和长按相册的一样:放在最后,上面一条分隔线,已固定的是红色的 Unpin)。id 是 Pin 的 ID */
+  /** 长按封面的菜单里的 Pin / Unpin 一行(页面里的三个点不放;和长按相册的一样:放在最后,上面一条分隔线,已固定的是红色的 Unpin)。id 是 Pin 的 ID */
   const pinRow = (id: string, album: AlbumSummary | null = null) => {
     const on = pins.pins.some((p) => p.id === id)
     return { label: on ? 'Unpin' : 'Pin', icon: on ? <UnpinIcon /> : <PinIcon />, danger: on, divider: true, run: () => togglePin(id, album) }
@@ -559,30 +609,42 @@ export default function CollectionsPage({
   const menuAlbum = ctxPin ? null : ctxAlbum
   const toggle = (id: SectionId) => setCollapsed(collapsed.includes(id) ? collapsed.filter((x) => x !== id) : [...collapsed, id])
 
-  const addPhotos = async (album: AlbumSummary, items: Item[]) => {
+  const addPhotos = (album: AlbumSummary, items: Item[]) => {
     const ids = items.map((i) => i.id)
-    try {
-      // Pinned 里的 Favorites / Archive 的 Add Photos = 把选的照片收藏 / 归档(接口一次最多 100 个)
-      if (album.id === 'favorites' || album.id === 'archive') {
-        for (let i = 0; i < ids.length; i += 100) await (album.id === 'favorites' ? api.favorite(ids.slice(i, i + 100), true) : api.archive(ids.slice(i, i + 100), true))
-      } else await api.albumAdd(album.id, ids) // 成功是静默的,只在失败时提示
-      mutated()
-    } catch (e) {
-      setToast(errText(e))
+    // 先在界面上加好(打开着的相册里插进来、相册的张数和封面跟着变),改动进发件箱,断网也会在恢复后存上;只有被拒才提示
+    if (album.id === 'favorites' || album.id === 'archive') {
+      // Pinned 里的 Favorites / Archive 的 Add Photos = 把选的照片收藏 / 归档
+      const changes = flagChanges(album.id === 'favorites' ? 'favorite' : 'archived', true)
+      broadcastItems(items, changes)
+      void (album.id === 'favorites' ? api.favorite(ids, true) : api.archive(ids, true)).then(() => void pins.reload()).catch((e) => {
+        setToast(errText(e))
+        mutated()
+      })
+      return
     }
+    const fresh = items.filter((i) => !album.cover || i.id !== album.cover.id)
+    albums.patch(album.id, { count: album.count + fresh.length, cover: album.cover ?? (items[0] ? { id: items[0].id, thumb: items[0].thumb } : null) })
+    broadcastAlbumAdd(album.id, items)
+    void api.albumAdd(album.id, ids).then(() => void pins.reload()).catch((e) => {
+      setToast(errText(e))
+      mutated()
+    })
   }
   const deleteAlbum = async () => {
     const a = deleting
     if (!a) return
     setDeleting(null)
+    // 先从界面上拿掉(相册、Pinned 里固定的它),再请求;失败就提示并重新取一遍
+    albums.remove(a.id)
+    if (albumId === a.id) setAlbumId(null)
+    if (albumPinned(pins.pins, a.id)) pins.drop(PIN_ALBUM + a.id)
     try {
       await api.deleteAlbum(a.id) // 只删相册集本身,照片都还在;固定过的话后端也一起拿掉
-      albums.remove(a.id)
-      if (albumId === a.id) setAlbumId(null)
       setVersion((v) => v + 1)
-      void pins.reload()
     } catch (e) {
       setToast(errText(e))
+      void albums.reload()
+      void pins.reload()
     }
   }
 
@@ -610,7 +672,7 @@ export default function CollectionsPage({
     // Featured Photos:精选队列最新的一排照片,点照片进查看器;点标题进整个精选网格
     if (id === 'featured' && highlights?.featured.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {highlights.featured.map((it) => {
             const face: AlbumSummary = { id: `featured:${it.id}`, name: '', count: 0, createdAt: 0, updatedAt: 0, cover: { id: it.id, thumb: it.thumb } }
             return (
@@ -631,7 +693,7 @@ export default function CollectionsPage({
     // Memories:一条回忆一张(标题,下面一行是日期 / 年份)
     if (id === 'memories' && memoryFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {memoryFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openMemory(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
@@ -641,7 +703,7 @@ export default function CollectionsPage({
     // Recent Days:每天一张(标题 Today / Yesterday / 星期几 / 日期,下面一行是地点或标签),点进去是那一天的全部照片
     if (id === 'recent' && highlights?.days.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {dayFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openDay(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
@@ -651,7 +713,7 @@ export default function CollectionsPage({
     // People:一个人一张(封面是人脸附近裁出来的一块,下面是名字)
     if (id === 'people' && peopleFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {peopleFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openPerson(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
@@ -661,7 +723,7 @@ export default function CollectionsPage({
     // Trips:一次旅行一张(标题是目的地,下面一行是日期范围)
     if (id === 'trips' && tripFaces.length)
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {tripFaces.map((face) => (
             <AlbumTile key={face.id} album={face} size={tileSize(index)} onOpen={(from) => openTrip(face, from)} onLongPress={(info) => onLong(face, info)} />
           ))}
@@ -673,7 +735,7 @@ export default function CollectionsPage({
       // Pinned:没有固定任何集合时才是空状态卡片
       if (pins.pins.length === 0) return pins.loaded ? <EmptyCard icon={def.icon} heading={def.heading} text={def.text} /> : null
       return (
-        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+        <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
           {pins.pins.map((p) => {
             const face = pinFace(p)
             return <AlbumTile key={p.id} album={face} size={tileSize(index)} onOpen={(from) => openFace(face, from)} onLongPress={(info) => onLong(face, info)} />
@@ -685,7 +747,7 @@ export default function CollectionsPage({
     // Albums
     if (albums.error && albums.albums.length === 0)
       return (
-        <div className="mx-6 flex h-[172px] flex-col items-center justify-center gap-3 sq-22 bg-black/[0.05] px-6 text-center text-[15px] text-black/45 dark:bg-white/10 dark:text-white/45">
+        <div className="mx-5 flex h-[172px] flex-col items-center justify-center gap-3 sq-22 bg-black/[0.05] px-6 text-center text-[15px] text-black/45 dark:bg-white/10 dark:text-white/45">
           <span>{albums.error}</span>
           <button className="text-primary text-base font-medium" onClick={() => void albums.reload()}>
             Try Again
@@ -695,7 +757,7 @@ export default function CollectionsPage({
     if (albums.loaded && albums.albums.length === 0)
       return <EmptyCard icon={<PhotoIcon size={40} />} heading="No Albums" text="Tap Albums, then the plus button, to create your first album." />
     return (
-      <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-6 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+      <div data-hscroll className="-my-1 flex gap-3 overflow-x-auto overscroll-x-contain px-5 py-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
         {albums.albums.map((a) => (
           <AlbumTile key={a.id} album={a} size={tileSize(index)} onOpen={(from) => openAlbumAt(a, from)} onLongPress={(info) => onLong(a, info)} />
         ))}
@@ -715,24 +777,22 @@ export default function CollectionsPage({
           {reordering ? (
             <ReorderList order={order} onChange={setOrder} label={(id) => SECTIONS[id].title} />
           ) : (
-            // 栏和栏之间、第一栏和大标题之间比原来紧一些(照苹果相册的截图量的)
-            <div className="-mt-4">
+            // 栏和栏之间、第一栏和大标题之间比原来紧一些(照苹果相册的截图量的);第一栏标题和 Search 页的 Recents 一样高
+            <div className="-mt-2.5">
             {order.map((id, index) => {
               const def = SECTIONS[id]
               const isCollapsed = collapsed.includes(id)
               const link = id === 'albums' || id === 'pinned' || id === 'media' || id === 'utilities' || (id === 'featured' && !!highlights?.featured.length) || (id === 'recent' && !!highlights?.days.length) || (id === 'trips' && tripList.length > 0) || (id === 'people' && peopleFaces.length > 0) || (id === 'memories' && memoryFaces.length > 0) // 收起后标题照样可以点,进所有相册集页 / Pinned 页 / 列表页 / 精选网格
               return (
                 <section key={id}>
-                  <div className="flex h-[44px] items-center justify-between px-6">
+                  <div className="flex h-[44px] items-center justify-between px-5">
                     <div className={`flex min-w-0 items-center gap-1.5 text-[22px] font-bold text-black dark:text-white ${link ? 'cursor-pointer' : ''}`} onClick={link ? () => (id === 'pinned' ? setShowPinned(true) : id === 'media' || id === 'utilities' ? openList(id, null) : id === 'featured' ? openFeatured(null) : id === 'recent' ? openPage('recentDays', null) : id === 'trips' || id === 'people' || id === 'memories' ? openPage(id, null) : openList('albums', null)) : undefined}>
                       <span className="truncate">{def.title}</span>
                       {link && <Chevron dir="right" size={14} className="shrink-0 text-black/35 dark:text-white/40" />}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
                     {id === 'pinned' && !isCollapsed && (
-                      <button type="button" onClick={() => setEditingPins(true)} className="text-primary h-7 rounded-full bg-black/[0.06] px-3 text-[15px] font-semibold active:bg-black/10 dark:bg-white/10">
-                        Edit
-                      </button>
+                      <PillButton onClick={() => setEditingPins(true)}>Edit</PillButton>
                     )}
                     <button type="button" aria-label={isCollapsed ? `Expand ${def.title}` : `Collapse ${def.title}`} aria-expanded={!isCollapsed} onClick={() => toggle(id)} className="text-primary grid h-7 w-7 place-items-center rounded-full bg-black/[0.06] active:bg-black/10 dark:bg-white/10">
                       <Chevron dir={isCollapsed ? 'right' : 'down'} size={13} />
@@ -741,7 +801,7 @@ export default function CollectionsPage({
                   </div>
                   <Collapse open={!isCollapsed}>{body(id, index)}</Collapse>
                   {/* 收起时,每栏之间的细线 */}
-                  <div className={`mx-6 h-px bg-black/10 transition-opacity duration-300 dark:bg-white/15 ${isCollapsed ? 'opacity-100' : 'opacity-0'}`} />
+                  <div className={`mx-5 h-px bg-black/10 transition-opacity duration-300 dark:bg-white/15 ${isCollapsed ? 'opacity-100' : 'opacity-0'}`} />
                 </section>
               )
             })}
@@ -868,7 +928,6 @@ export default function CollectionsPage({
           returnTo={() => returnRect(openTile ?? current.id)}
           onBack={() => setAlbumId(null)}
           onEdit={(a) => setSheet({ type: 'edit', album: a })}
-          menuRows={[pinRow(PIN_ALBUM + current.id, current)]}
           onAddPhotos={setAdding}
           onDelete={setDeleting}
           onCountChanged={() => {
@@ -894,8 +953,7 @@ export default function CollectionsPage({
           smart={SMART[smartPin.id].lock}
           tile={openTile ?? smartPin.id}
           version={version}
-          onSetCover={smartPin.id === 'recentlyViewed' ? undefined : (item) => pins.setCover(smartPin.id, item.id)}
-          menuRows={[pinRow(smartPin.id)]}
+          onSetCover={smartPin.id === 'recentlyViewed' ? undefined : (item) => pins.setCover(smartPin.id, item)}
           onAddPhotos={smartPin.id === 'favorites' || smartPin.id === 'archive' ? setAdding : undefined}
           from={albumFrom}
           returnTo={() => returnRect(openTile ?? smartPin.id)}
@@ -938,9 +996,7 @@ export default function CollectionsPage({
               ? personMenu(personOf(special.key)!)
               : special.key.startsWith('memory:') && memoryOf(special.key)
                 ? memoryMenu(memoryOf(special.key)!)
-                : special.key.startsWith('trip:') || special.key.startsWith('day:') || special.key === 'featured'
-                  ? [pinRow(special.key)]
-                  : undefined
+                : undefined
           }
           onEdit={
             special.key.startsWith('person:') && personOf(special.key)
@@ -953,7 +1009,11 @@ export default function CollectionsPage({
             special.key.startsWith('person:')
               ? (item) => api.personUpdate(Number(special.key.slice(7)), { coverAsset: item.id }).finally(() => void reloadPeople())
               : special.key.startsWith('memory:')
-                ? (item) => api.memoryUpdate(special.key.slice(7), { cover: item.id }).catch((e) => setToast(errText(e))).finally(() => void reloadHighlights())
+                ? (item) => {
+                    const id = special.key.slice(7)
+                    patchHighlights((h) => ({ ...h, memories: (h.memories ?? []).map((x) => (x.id === id ? { ...x, cover: { id: item.id, thumb: item.thumb } } : x)) })) // 先换上
+                    return api.memoryUpdate(id, { cover: item.id }).catch((e) => setToast(errText(e))).finally(() => void reloadHighlights())
+                  }
                 : undefined
           }
           deleteLabel="Delete Trip"
@@ -981,7 +1041,7 @@ export default function CollectionsPage({
           query={tripQuery(editingTrip)}
           initialName={editingTrip.title ?? ''}
           onClose={() => setEditingTrip(null)}
-          onSave={(name, exclude) => editTrip(editingTrip, name, exclude)}
+          onSave={(name, exclude, cover) => editTrip(editingTrip, name, exclude, cover)}
         />
       )}
       {/* 人物信息面板:换封面(右下角)、Review Photos(封面和名字中间)、起名;人物页三个点的信息行、长按人物封面的 Rename 都打开它 */}
@@ -1058,8 +1118,10 @@ export default function CollectionsPage({
         <AlbumEditSheet
           mode={sheet}
           onClose={() => setSheet(null)}
-          onSaved={() => {
+          onSaved={(a) => {
             setSheet(null)
+            const old = albums.albums.find((x) => x.id === a.id)
+            if (old) albums.patch(a.id, { name: a.name, ...(a.cover ? { cover: a.cover } : {}), count: old.count + (a.added ?? 0) }) // 已有的相册:先按新的显示
             mutated()
           }}
         />

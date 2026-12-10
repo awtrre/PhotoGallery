@@ -113,7 +113,14 @@ export default function Shell() {
   const query = useMemo(() => buildQuery(opts), [opts])
   const src = useMemo<TimelineSource>(() => ({ kind: 'photos', query }), [query])
   // 时间线:按位置加载。换筛选 / 排序时问网格现在屏幕上是哪些照片,新列表里把它们放回原位
-  const photos = useTimeline(src, { snapshot: () => gridRef.current?.snapshot() ?? null })
+  // 别处改了收藏 / 归档:不该留在这里的拿掉,该出现的(取消归档的)插进来;只有没按类型筛选时才插(类型这里判断不了)
+  const photos = useTimeline(src, {
+    snapshot: () => gridRef.current?.snapshot() ?? null,
+    follow: {
+      keep: (i) => keepInList(i),
+      accept: (i) => !opts.types.length && !opts.notInAlbum && (opts.showScreenshots || (i.category !== '截图' && i.category !== '录屏')) && keepInList(i),
+    },
+  })
   // 上传:点右上角的「+」选照片、视频或 zip(同名的照片加视频自动配成 Live 图)。
   // 开始上传后「+」变成总进度圈,点开看每个文件的进度;有失败的变成叉;全部成功变成勾,点勾才把新照片放进瀑布流
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -200,24 +207,27 @@ export default function Shell() {
   return (
     <App theme="ios" safeAreas>
       <div className="fixed inset-0" style={GRID_VARS}>
-        <PhotoGrid
-          ref={gridRef}
-          items={photos.items}
-          place={photos.place}
-        loading={photos.loading}
-          sections={photos.sections}
-          onRange={photos.ensure}
-          active={tab === 'library'}
-          onOpen={(it) => {
-            setOpenFrom(null)
-            setOpenId(it.id)
-          }}
-          onLongPress={photoMenu.onLongPress}
-          footer={footer}
-          onVisibleRange={setRange}
-          square={opts.square}
-          onColsChange={setCols}
-        />
+        {/* 照片最上边和 Collections 第一栏标题的字顶齐平(比别的页的 --grid-top 低 3) */}
+        <div className="absolute inset-0" style={{ '--grid-top': 'calc(var(--k-safe-area-top) + 79px)' } as React.CSSProperties}>
+          <PhotoGrid
+            ref={gridRef}
+            items={photos.items}
+            place={photos.place}
+          loading={photos.loading}
+            sections={photos.sections}
+            onRange={photos.ensure}
+            active={tab === 'library'}
+            onOpen={(it) => {
+              setOpenFrom(null)
+              setOpenId(it.id)
+            }}
+            onLongPress={photoMenu.onLongPress}
+            footer={footer}
+            onVisibleRange={setRange}
+            square={opts.square}
+            onColsChange={setCols}
+          />
+        </div>
 
         {/* Collections:相册集页(自带标题栏) */}
         <CollectionsPage active={tab === 'collections'} onHideTabs={setTabsHidden} openAlbum={albumRequest} onOpenAlbumHandled={() => setAlbumRequest(null)} onShowInLibrary={showInLibrary} />
@@ -314,7 +324,18 @@ export default function Shell() {
         )}
 
         {/* 搜索:独立的整页,Library 和 Collections 都能进 */}
-        {searching && <SearchPage onClose={() => setSearching(false)} onOpenPhoto={() => {}} onShowInLibrary={(item) => showInLibrary(item, () => setSearching(false))} />}
+        {searching && (
+          <SearchPage
+            onClose={() => setSearching(false)}
+            onOpenPhoto={() => {}}
+            onShowInLibrary={(item) => showInLibrary(item, () => setSearching(false))}
+            onOpenCollection={(id) => {
+              setSearching(false)
+              setAlbumRequest(id)
+              setTab('collections')
+            }}
+          />
+        )}
 
         {photoMenu.menu}
       </div>

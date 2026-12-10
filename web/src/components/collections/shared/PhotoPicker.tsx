@@ -93,6 +93,9 @@ export default function PhotoPicker(props: Props) {
   const { single, pool, albumId, lock, initialSelected, onClose, onConfirm, level = 1, contained = false } = props
   const [sel, setSel] = useState<Map<string, Item>>(() => new Map((initialSelected ?? []).map((i) => [i.id, i])))
   const ids = useMemo(() => new Set(sel.keys()), [sel])
+  // 有预先勾上的(Select Photos 改已有的):一张都没改时右上角的勾是灰的,点不了
+  const initialIds = useMemo(() => new Set((initialSelected ?? []).map((i) => i.id)), [initialSelected])
+  const changed = !initialSelected || ids.size !== initialIds.size || [...ids].some((id) => !initialIds.has(id))
   const pick = (item: Item) =>
     setSel((prev) => {
       if (single) return new Map([[item.id, item]])
@@ -101,16 +104,16 @@ export default function PhotoPicker(props: Props) {
       else next.set(item.id, item)
       return next
     })
-  const shared = { ids, pick, count: sel.size, firstThumb: [...sel.values()][0]?.thumb, onClose, onConfirm: () => onConfirm([...sel.values()]), level, contained }
+  const shared = { ids, pick, count: sel.size, changed, firstThumb: [...sel.values()][0]?.thumb, onClose, onConfirm: () => onConfirm([...sel.values()]), level, contained }
   return pool ? <PoolBody pool={pool} {...shared} /> : <LibraryBody albumId={albumId} lock={lock} {...shared} />
 }
 
-type BodyProps = { ids: ReadonlySet<string>; pick: (item: Item) => void; count: number; firstThumb?: string; onClose: () => void; onConfirm: () => void; level: number; contained: boolean }
+type BodyProps = { ids: ReadonlySet<string>; pick: (item: Item) => void; count: number; /** 和预先勾上的比有没有改过 */ changed: boolean; firstThumb?: string; onClose: () => void; onConfirm: () => void; level: number; contained: boolean }
 
-function PoolBody({ pool, ids, pick, count, onClose, onConfirm, level, contained }: BodyProps & { pool: Item[] }) {
+function PoolBody({ pool, ids, pick, count, changed, onClose, onConfirm, level, contained }: BodyProps & { pool: Item[] }) {
   const preview = usePhotoMenu({ variant: 'preview', onPick: pick }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
   return (
-    <Frame canConfirm={count > 0} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained}>
+    <Frame canConfirm={count > 0 && changed} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained}>
       <PhotoGrid
         items={pool}
         active
@@ -126,7 +129,7 @@ function PoolBody({ pool, ids, pick, count, onClose, onConfirm, level, contained
   )
 }
 
-function LibraryBody({ albumId, lock, ids, pick, count, firstThumb, onClose, onConfirm, level, contained }: BodyProps & { albumId?: string; lock?: Lock }) {
+function LibraryBody({ albumId, lock, ids, pick, count, changed, firstThumb, onClose, onConfirm, level, contained }: BodyProps & { albumId?: string; lock?: Lock }) {
   const { opts, patchOpts } = useLibraryOptions(undefined, undefined, 'gallery.square.picker')
   const [menuOpen, setMenuOpen] = useState(false)
   const [cols, setCols] = useState(4)
@@ -188,7 +191,7 @@ function LibraryBody({ albumId, lock, ids, pick, count, firstThumb, onClose, onC
   )
 
   return (
-    <Frame canConfirm={count > 0} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained} bottom={bottom}>
+    <Frame canConfirm={count > 0 && changed} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained} bottom={bottom}>
       <PhotoGrid
         ref={gridRef}
         items={photos.items}

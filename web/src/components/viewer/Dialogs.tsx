@@ -1,6 +1,8 @@
 import { Glass } from 'konsta/react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../../api/client'
+import { patchAlbumEverywhere } from '../../hooks/useAlbums'
+import { broadcastAlbumAdd } from '../../lib/itemEvents'
 import { nearbyPlaces, searchPlaces, type PlaceHit } from '../../api/places'
 import type { AlbumSummary, Item, Location } from '../../api/types'
 import { softShadow } from '../glassStyle'
@@ -292,7 +294,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
  * 右上角的 + 新建相册:直接用相册页的"新建相册"面板(名字可以不写、可以再加照片、换封面),这些照片已经预先放在里面。
  * 加完滑下去,onDone 收到一句提示("Added to …")
  */
-export function AddToAlbumSheet({ photos, onDone, onClose }: { photos: Item[]; onDone: (message: string) => void; onClose: () => void }) {
+export function AddToAlbumSheet({ photos, onDone, onError, onClose }: { photos: Item[]; onDone: (message: string) => void; /** 后台保存失败(面板已经关了) */ onError?: (message: string) => void; onClose: () => void }) {
   const [albums, setAlbums] = useState<AlbumSummary[] | null>(null)
   const [creating, setCreating] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -312,18 +314,17 @@ export function AddToAlbumSheet({ photos, onDone, onClose }: { photos: Item[]; o
     }
   }, [])
 
-  const addTo = async (a: AlbumSummary, close: () => void) => {
+  // 点了就关,在后台存;失败由 onError 提示
+  const addTo = (a: AlbumSummary, close: () => void) => {
     if (busy) return
     setBusy(true)
-    setError('')
-    try {
-      const r = await api.albumAdd(a.id, photos.map((p) => p.id))
-      onDone(r.added ? `Added to “${a.name}”` : `Already in “${a.name}”`)
-      close()
-    } catch (e) {
-      setError(errText(e))
-      setBusy(false)
-    }
+    close()
+    // 和换封面一样:先在界面上加好(相册里插进这些照片、张数和封面跟着变),改动进发件箱;只有被拒才提示
+    const fresh = photos.filter((p) => !a.cover || p.id !== a.cover.id)
+    patchAlbumEverywhere(a.id, { count: a.count + fresh.length, cover: a.cover ?? (photos[0] ? { id: photos[0].id, thumb: photos[0].thumb } : null) })
+    broadcastAlbumAdd(a.id, photos)
+    onDone(`Added to “${a.name}”`)
+    api.albumAdd(a.id, photos.map((p) => p.id)).catch((e) => onError?.(errText(e)))
   }
 
   return (

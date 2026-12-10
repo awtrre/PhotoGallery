@@ -20,7 +20,8 @@ type HeaderProps = {
  *  Library、Collections、相册集页、相册里面共用 */
 export default function Header({ title, subtitle, overlay = false, right, left, center = false, compact = false }: HeaderProps) {
   const fade = 'absolute inset-0 transition-opacity duration-200'
-  const titleCls = center ? 'text-[17px] leading-none font-semibold' : compact ? 'truncate text-[22px] leading-tight font-bold' : 'text-[34px] leading-none font-bold tracking-tight'
+  // 大标题左边和下面各栏的标题对齐(20),上边和 Search 页的大标题一样高
+  const titleCls = center ? 'text-[17px] leading-none font-semibold' : compact ? 'truncate text-[22px] leading-tight font-bold' : 'pl-1 pt-[3px] text-[34px] leading-none font-bold tracking-tight'
   return (
     <header data-chrome className="pointer-events-none fixed inset-x-0 top-0 z-30 pt-[var(--k-safe-area-top)] pb-5">
       {/* 静止时:白色(深色模式为黑色)渐变,盖住下面滚过的照片 */}
@@ -50,7 +51,7 @@ export default function Header({ title, subtitle, overlay = false, right, left, 
           } ${compact ? 'flex h-11 flex-col justify-center' : ''}`}
         >
           <h1 className={titleCls}>{title}</h1>
-          {subtitle && !center && <p className={compact ? `text-[15px] leading-tight font-medium ${overlay ? 'text-white/80' : 'text-black/50 dark:text-white/50'}` : 'mt-0.5 text-[17px] leading-tight font-semibold'}>{subtitle}</p>}
+          {subtitle && !center && <p className={compact ? `text-[15px] leading-tight font-medium ${overlay ? 'text-white/80' : 'text-black/50 dark:text-white/50'}` : 'mt-1.5 pl-1 text-[17px] leading-tight font-semibold'}>{subtitle}</p>}
         </div>
         {right && <div className="pointer-events-auto relative z-10 ml-auto pl-2" style={{ marginRight: TOP_X - 16 }}>{right}</div>}
       </div>

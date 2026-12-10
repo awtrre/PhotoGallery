@@ -19,7 +19,7 @@ const SIZE = 34
  * 改完调 onChanged 重新取详情;人物统计、照片分照常早上算。
  * 返回 row(头像那一排,放进查看器里跟着详情栏移动的那一层)和 overlays(菜单、起名面板、确认框,放在不带 transform 的地方)
  */
-export function usePhotoFaces({ item, faces, onChanged, onOpenPerson, say }: { item: Item | undefined; faces: PhotoFace[]; onChanged: () => void; onOpenPerson?: (personId: number) => void; say: (msg: string) => void }): { row: ReactNode; overlays: ReactNode } {
+export function usePhotoFaces({ item, faces: given, onChanged, onOpenPerson, say }: { item: Item | undefined; faces: PhotoFace[]; onChanged: () => void; onOpenPerson?: (personId: number) => void; say: (msg: string) => void }): { row: ReactNode; overlays: ReactNode } {
   // 菜单关掉时只收 open,位置和内容留着:淡出时还在头像下面,不会跳到屏幕左上角闪一下
   const [menu, setMenu] = useState<{ face: PhotoFace; left: number; top: number } | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -28,6 +28,25 @@ export function usePhotoFaces({ item, faces, onChanged, onOpenPerson, say }: { i
   const [creating, setCreating] = useState<PersonCandidate | null>(null) // 新建人物面板(这张脸当候选)
   const [picking, setPicking] = useState<PhotoFace | null>(null)
   const [denying, setDenying] = useState<PhotoFace | null>(null)
+  // 先在本地改好的脸(This Is Not、归给某人):不等请求。记着是在哪一份详情上改的,详情重新取回来(given 换了)就用后端的
+  const [local, setLocal] = useState<{ src: PhotoFace[] | null; map: Record<number, PhotoFace> }>({ src: null, map: {} })
+  const overrides = local.src === given ? local.map : {}
+  const faces = given.map((f) => overrides[f.id] ?? f)
+  /** 先改本地这张脸,再请求;失败就改回去并提示 */
+  const runLocal = (f: PhotoFace, next: PhotoFace, p: Promise<unknown>) => {
+    const src = given
+    setLocal((l) => ({ src, map: { ...(l.src === src ? l.map : {}), [f.id]: next } }))
+    void p.then(
+      () => {
+        onChanged()
+        notifyPeopleChanged()
+      },
+      (e) => {
+        setLocal((l) => (l.src === src ? { src, map: Object.fromEntries(Object.entries(l.map).filter(([k]) => Number(k) !== f.id)) } : l))
+        fail(e)
+      },
+    )
+  }
   const crop = (f: PhotoFace): FaceCrop => ({ assetId: item?.id ?? '', preview: item?.preview ?? '', thumb: item?.thumb ?? '', box: f.box, width: f.width, height: f.height })
   const nameOf = (f: PhotoFace) => f.person?.name ?? (f.person?.isMe ? 'Me' : null)
   const fail = (e: unknown) => say(e instanceof Error ? e.message : String(e))
@@ -104,7 +123,7 @@ export function usePhotoFaces({ item, faces, onChanged, onOpenPerson, say }: { i
           blocked={!!creating}
           onNew={() => toNew(picking)}
           onClose={() => setPicking(null)}
-          onPick={(to) => run(api.personNameFace([picking.id], { person: to.id }, picking.kind === 'unnamed'))}
+          onPick={(to) => runLocal(picking, { ...picking, kind: to.name || to.isMe ? 'named' : 'unnamed', person: { id: to.id, name: to.name, isMe: !!to.isMe, visibility: to.visibility } }, api.personNameFace([picking.id], { person: to.id }, picking.kind === 'unnamed'))}
         />
       )}
       {/* 和 People 页 + 里同一个面板:Select Photos 里只预先勾上这张,和他像的照片排在后面没勾。保存后两层一起关 */}
@@ -141,7 +160,7 @@ export function usePhotoFaces({ item, faces, onChanged, onOpenPerson, say }: { i
         onConfirm={() => {
           const f = denying
           setDenying(null)
-          if (f?.person) run(api.personRemove(f.person.id, { faces: [f.id] }))
+          if (f?.person) runLocal(f, { ...f, kind: 'new', person: null }, api.personRemove(f.person.id, { faces: [f.id] }))
         }}
         onCancel={() => setDenying(null)}
       />

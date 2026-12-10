@@ -1,4 +1,5 @@
 import { notifyAuthRequired } from './auth'
+import { enqueue, outboxIdle, setOutboxSender, writeSeq, wroteRecently } from './outbox'
 import type { AlbumList, Bucket, Highlights, Item, TimelineSource, AlbumPhotoPage, AlbumPhotoQuery, AlbumSort, Location, MapItem, Pin, PhotoDetail, PhotoPage, PhotoQuery, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
@@ -12,8 +13,8 @@ export class ApiError extends Error {
   }
 }
 
-/** 所有请求都走这里:统一处理 success:false 和网络错误,出错抛 ApiError(message 来自后端;上传相关接口是英文,其他接口可能是中文) */
-async function request<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
+/** 真正发请求:统一处理 success:false 和网络错误,出错抛 ApiError(message 来自后端;上传相关接口是英文,其他接口可能是中文;网络不通 status = 0) */
+async function send<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {}
   let res: Response
   try {
@@ -30,6 +31,24 @@ async function request<T>(path: string, init?: RequestInit & { json?: unknown })
   if (!res.ok || !data?.success) throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status)
   return data as T
 }
+
+/** 读接口(和不进发件箱的写接口):读之前等发件箱里的改动都写进去,不然会拿到改之前的数据把界面盖回去;刚改过就跳过浏览器缓存 */
+async function request<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
+  const read = !init?.method || init.method === 'GET'
+  if (!read) return send<T>(path, init)
+  // 读的途中又改了东西:这次读到的可能是改之前的,等改动写进去再读一遍
+  for (;;) {
+    await outboxIdle()
+    if (init?.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    const at = writeSeq()
+    const r = await send<T>(path, wroteRecently() ? { ...init, cache: 'no-cache' } : init)
+    if (writeSeq() === at) return r
+  }
+}
+
+/** 改东西的接口:进发件箱(断网、关掉 App 都不丢,按顺序发,网络不通就过一会儿再试)。界面要先改好,不等它 */
+const queued = <T,>(path: string, method: string, json?: unknown) => enqueue<T>(path, method, json)
+setOutboxSender((op) => send(op.path, { method: op.method, json: op.json }))
 
 /** 上传一个文件(请求体就是文件本身),带上传进度。fetch 拿不到上传进度,所以这里用 XMLHttpRequest;错误处理和 request 一致 */
 function sendBlob<T>(method: 'PUT' | 'POST', path: string, blob: Blob, opts: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal } = {}): Promise<T> {
@@ -94,32 +113,33 @@ export const api = {
   /** 当前条件下的总数(单独的接口:排序、翻页都不用重数) */
   photoTotal: (query: PhotoQuery = {}, signal?: AbortSignal) => request<{ total: number }>(`/api/photos/total${qs({ ...query })}`, { signal }),
   detail: (id: string) => request<PhotoDetail>(`/api/assets/detail${qs({ id })}`),
-  favorite: (ids: string[], value: boolean) => request<{ updated: number }>('/api/assets/favorite', { method: 'POST', json: { ids, value } }),
-  archive: (ids: string[], value: boolean) => request<{ updated: number }>('/api/assets/archive', { method: 'POST', json: { ids, value } }),
+  /** 收藏 / 归档 / 移出精选:超过 100 个自动分批,各批一起进发件箱 */
+  favorite: (ids: string[], value: boolean) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ updated: number }>('/api/assets/favorite', 'POST', { ids: part, value }))),
+  archive: (ids: string[], value: boolean) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ updated: number }>('/api/assets/archive', 'POST', { ids: part, value }))),
   /** Utilities / Media Types 列表页每项的张数(键是 Pin 的 ID) */
   /** A/B 标注(13.1):下一批照片对和标注进度;记结果(a / b 是页面上的左右);撤销 */
   /** 确认是旅行(可带名字)/ 否掉 / 改名 */
   /** 回忆:hide = 删除这条;fewer = 少显示这样的(这条留着,以后同一个人 / 主题 / 类型少出);exclude = 从回忆里移出这些照片;favorite = 收藏 / 取消收藏;cover = 换封面 */
-  memoryUpdate: (id: string, patch: { hide?: true; fewer?: true; exclude?: string[]; favorite?: boolean; cover?: string }) => request<{ success: boolean }>('/api/memories/update', { method: 'POST', json: { id, ...patch } }),
-  tripUpdate: (id: string, patch: { status?: 'trip' | 'hidden'; title?: string; exclude?: string[] }) => request<{ updated: number }>('/api/trips/update', { method: 'POST', json: { id, ...patch } }),
+  memoryUpdate: (id: string, patch: { hide?: true; fewer?: true; exclude?: string[]; favorite?: boolean; cover?: string }) => queued<{ success: boolean }>('/api/memories/update', 'POST', { id, ...patch }),
+  tripUpdate: (id: string, patch: { status?: 'trip' | 'hidden'; title?: string; exclude?: string[]; cover?: string }) => queued<{ updated: number }>('/api/trips/update', 'POST', { id, ...patch }),
   /** People(第 6 节) */
   people: () => request<{ people: Person[] }>('/api/people'),
-  personUpdate: (id: number, patch: { name?: string | null; visibility?: Person['visibility']; isMe?: true; coverAsset?: string }) => request<object>('/api/people/update', { method: 'POST', json: { id, ...patch } }),
-  peopleMerge: (ids: number[]) => request<{ into: number }>('/api/people/merge', { method: 'POST', json: { ids } }),
-  personRemove: (id: number, what: { assets?: string[]; faces?: number[] }) => request<object>('/api/people/remove', { method: 'POST', json: { id, ...what } }),
+  personUpdate: (id: number, patch: { name?: string | null; visibility?: Person['visibility']; isMe?: true; coverAsset?: string }) => queued<object>('/api/people/update', 'POST', { id, ...patch }),
+  peopleMerge: (ids: number[]) => queued<{ into: number }>('/api/people/merge', 'POST', { ids }),
+  personRemove: (id: number, what: { assets?: string[]; faces?: number[] }) => queued<object>('/api/people/remove', 'POST', { id, ...what }),
   /** Review Photos:他的脸;suggest = 可能是他的脸 */
   personFaces: (id: number, suggest = false) => request<{ faces: PersonFace[] }>(`/api/people/faces${qs(suggest ? { id, suggest: 1 } : { id })}`),
   /** 给脸起名 / 归到已有的人:whole = 这些脸所在的(没命名的)人整个处理;否则只动这些脸 */
   personNameFace: (faces: number[], to: { name: string } | { person: number }, whole = false) =>
-    request<{ person: number }>('/api/people/name-face', { method: 'POST', json: { faces, ...to, ...(whole ? { whole: true } : {}) } }),
+    queued<{ person: number }>('/api/people/name-face', 'POST', { faces, ...to, ...(whole ? { whole: true } : {}) }),
   /** People 页 +:还没在 People 里的人(没过门槛的簇、没归属的脸临时归成的堆) */
   personCandidates: () => request<{ candidates: PersonCandidate[] }>('/api/people/candidates'),
   /** + 里一个候选的照片(新建人物面板预先全勾上) */
   candidatePhotos: (c: { person: number } | { faces: number[] }) => request<{ items: Item[]; checked: string[] }>(`/api/people/candidate-photos${qs('person' in c ? { person: c.person } : { faces: c.faces.join(',') })}`),
   /** 新建人物面板保存:勾着的照片各取一张脸归给这个人(名字可以不写) */
   personCreate: (body: { person?: number; faces?: number[]; assets: string[]; name?: string; cover?: string }) => request<{ person: number }>('/api/people/create', { method: 'POST', json: body }),
-  personReview: (id: number, yes: number[], no: number[]) => request<object>('/api/people/review', { method: 'POST', json: { id, yes, no } }),
-  featuredRemove: (ids: string[]) => request<{ removed: number }>('/api/featured/remove', { method: 'POST', json: { ids } }),
+  personReview: (id: number, yes: number[], no: number[]) => queued<object>('/api/people/review', 'POST', { id, yes, no }),
+  featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
   highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
   collectionCounts: () => request<{ counts: Record<string, number> }>('/api/collections/counts'),
   /** 照片分析(见 analysis/):进度、待分析的照片、上报结果 */
@@ -130,11 +150,11 @@ export const api = {
   analysisPost: (items: unknown[]) => request<{ saved: number; rejected: { id: string; error: string }[] }>('/api/analysis', { method: 'POST', json: { items } }),
   /** 记一次查看(Recently Viewed) */
   viewed: (id: string) => request<unknown>('/api/assets/viewed', { method: 'POST', json: { id } }),
-  caption: (id: string, caption: string) => request<{ caption: string }>('/api/assets/caption', { method: 'PUT', json: { id, caption } }),
+  caption: (id: string, caption: string) => queued<{ caption: string }>('/api/assets/caption', 'PUT', { id, caption }),
   /** 改拍摄时间:takenAt 是毫秒,和 Item.takenAt 一样,墙上时间按 UTC 记 */
-  takenAt: (id: string, takenAt: number) => request<{ takenAt: number }>('/api/assets/taken-at', { method: 'PUT', json: { id, takenAt } }),
+  takenAt: (id: string, takenAt: number) => queued<{ takenAt: number }>('/api/assets/taken-at', 'PUT', { id, takenAt }),
   /** 设置地点;传 null 清空(清空后不会再被自动解析) */
-  location: (id: string, location: Location | null) => request<{ updated: number }>('/api/assets/location', { method: 'PUT', json: { id, location } }),
+  location: (id: string, location: Location | null) => queued<{ updated: number }>('/api/assets/location', 'PUT', { id, location }),
   /** 下载原文件的地址(附件);Live 图要视频传 part=video */
   downloadUrl: (id: string, part?: 'photo' | 'video') => BASE + `/api/assets/download${qs({ id, part })}`,
   // 网页上传:begin 领序号 → part 传缩略图、预览图、(视频)转换后的 MP4、原文件 → commit 入库。原文件原样上传,其余由浏览器做好,服务端不再转换
@@ -163,29 +183,32 @@ export const api = {
     for (const part of rest) await request<{ added: number }>('/api/albums/add', { method: 'POST', json: { albumId: res.album.id, ids: part } })
     return res
   },
-  renameAlbum: (albumId: string, name: string) => request<{ album: { id: string; name: string } }>('/api/albums/name', { method: 'PUT', json: { albumId, name } }),
+  renameAlbum: (albumId: string, name: string) => queued<{ album: { id: string; name: string } }>('/api/albums/name', 'PUT', { albumId, name }),
   /** 把照片加进相册集,已经在里面的跳过;返回新加入的总张数 */
   albumAdd: async (albumId: string, ids: string[]) => {
-    let added = 0
-    for (const part of chunk(ids, IDS_PER_CALL)) added += (await request<{ added: number }>('/api/albums/add', { method: 'POST', json: { albumId, ids: part } })).added
-    return { added }
+    // 各批一起放进发件箱(关掉 App 也不会只存了前一半)
+    const rs = await Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ added: number }>('/api/albums/add', 'POST', { albumId, ids: part })))
+    return { added: rs.reduce((n, r) => n + r.added, 0) }
   },
   /** 把照片移出相册集(照片本身不动);返回移出的总张数 */
   albumRemove: async (albumId: string, ids: string[]) => {
-    let removed = 0
-    for (const part of chunk(ids, IDS_PER_CALL)) removed += (await request<{ removed: number }>('/api/albums/remove', { method: 'POST', json: { albumId, ids: part } })).removed
-    return { removed }
+    const rs = await Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/albums/remove', 'POST', { albumId, ids: part })))
+    return { removed: rs.reduce((n, r) => n + r.removed, 0) }
   },
   /** 设封面;assetId 传 null 恢复默认(最早加入的那张) */
-  albumCover: (albumId: string, assetId: string | null) => request<{ cover: { id: string; thumb: string } | null }>('/api/albums/cover', { method: 'PUT', json: { albumId, assetId } }),
+  albumCover: (albumId: string, assetId: string | null) => queued<{ cover: { id: string; thumb: string } | null }>('/api/albums/cover', 'PUT', { albumId, assetId }),
   /** 删除相册集,只删集本身,照片和文件都不动 */
-  deleteAlbum: (albumId: string) => request<{ success: true }>(`/api/albums${qs({ albumId })}`, { method: 'DELETE' }),
+  deleteAlbum: (albumId: string) => queued<{ success: true }>(`/api/albums${qs({ albumId })}`, 'DELETE'),
+  /** Collections 页的排版(栏的顺序、封面大小);没存过的项没有 */
+  collectionsLayout: () => request<{ layout: { order?: string[]; size?: string } }>('/api/collections/layout'),
+  /** 只传要改的项 */
+  setCollectionsLayout: (patch: { order?: string[]; size?: string }) => queued<{ success: true }>('/api/collections/layout', 'PUT', patch),
   /** Collections 页 Pinned 里固定的集合(按顺序) */
   pins: () => request<{ pins: Pin[] }>('/api/pins'),
   /** 整体替换固定的集合(增、删、排序);返回新的列表 */
-  setPins: (ids: string[]) => request<{ pins: Pin[] }>('/api/pins', { method: 'PUT', json: { ids } }),
+  setPins: (ids: string[]) => queued<{ pins: Pin[] }>('/api/pins', 'PUT', { ids }),
   /** 智能集合的封面;assetId 传 null 恢复默认(最新的一张) */
-  pinCover: (id: string, assetId: string | null) => request<{ pins: Pin[] }>('/api/pins/cover', { method: 'PUT', json: { id, assetId } }),
+  pinCover: (id: string, assetId: string | null) => queued<{ pins: Pin[] }>('/api/pins/cover', 'PUT', { id, assetId }),
 
   // ---------- 时间线(按位置加载,见后端 timelineRoutes) ----------
   /** 每个月多少张,按当前排序方向排好 */

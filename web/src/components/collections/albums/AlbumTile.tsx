@@ -76,10 +76,10 @@ export default function AlbumTile({ album, size, onOpen, onLongPress }: { album:
 }
 
 /** Add to Album / Add to Person 里的一格:点一下选它;按住 0.4 秒浮起封面(长按菜单找它用 data-pick-tile) */
-export function PickTile({ album, onTap, onLongPress }: { album: AlbumSummary; onTap: () => void; onLongPress: (info: LongPressInfo) => void }) {
+export function PickTile({ album, onTap, onLongPress, label = `Add to ${album.name}` }: { album: AlbumSummary; onTap: () => void; onLongPress: (info: LongPressInfo) => void; /** 读屏念的名字;默认是选相册用的 "Add to 名字" */ label?: string }) {
   const press = useLongPress((el) => onLongPress({ rect: el.getBoundingClientRect(), radius: PICK_R, font: PICK_FONT }), onTap)
   return (
-    <button type="button" data-pick-tile={album.id} className="aspect-square text-left" aria-label={`Add to ${album.name}`} style={NO_CALLOUT} {...press}>
+    <button type="button" data-pick-tile={album.id} className="aspect-square text-left" aria-label={label} style={NO_CALLOUT} {...press}>
       <AlbumFace album={album} radius={PICK_R} font={PICK_FONT} wrap style={{ width: '100%', height: '100%' }} />
     </button>
   )

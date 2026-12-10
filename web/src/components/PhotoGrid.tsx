@@ -51,7 +51,10 @@ const RAMP_MS = 40
 const RAMP_OTHER = [0.5, OVERSCAN_OTHER] // 当前档走完后,另外两档也分两步挂;走完时什么都不用再挂(不然最后一下新挂的格子是同步解码,又卡一截)
 const RAMP_STEPS = RAMP.length + RAMP_OTHER.length
 const OVERSCAN_SCRUB = 0.5 // 拖滚动条时一下跳很远,多渲染的几屏马上又用不上:只留半屏,每次跳过去要挂的格子少很多
-const POOL_MAX = 500 // 预加载池最多持有多少张;手机内存紧就调小
+/** 手机 / 平板:内存上限低(添加到主屏的 Web App 更低,超了整页被系统杀掉),预加载池和提前解码的张数都少一些 */
+const MOBILE = typeof navigator !== 'undefined' && (/iPhone|iPad|iPod|Android/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1))
+const POOL_MAX = MOBILE ? 200 : 500 // 预加载池最多持有多少张(每张解码后近 1MB)
+const PRELOAD_NEAR = MOBILE ? 100 : 160 // 离视口最近的多少张提前下载解码
 
 /**
  * 缩略图预加载池:提前下载并解码,而且一直持有 Image 对象。
@@ -242,6 +245,15 @@ function preloadPreview(url: string) {
   new Image().src = url
 }
 
+/** 格子左下角的小爱心(收藏的照片);长按菜单里照片缩回格子时也画这个 */
+export function FavoriteBadge() {
+  return (
+    <svg className="absolute bottom-1 left-1.5 drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)]" width="13" height="13" viewBox="0 0 24 24" fill="#fff">
+      <path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 2.8 4.5 6.5 4.5c2 0 3.5 1.1 4.3 2.6l1.2 2 1.2-2c.8-1.5 2.3-2.6 4.3-2.6 3.7 0 5.6 3.9 4.1 7.3C19.5 16.4 12 21 12 21z" />
+    </svg>
+  )
+}
+
 const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fast }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean; /** 拖滚动条中:缩略图后台解码(平时同步解码是为了滑回来时不闪,拖滚动条时一下挂上一大片,同步解码会卡住) */ fast: boolean }) {
   // 点一下打开;按住不动弹出长按菜单(onLongPress 没传就没有长按)。长按松手后浏览器补的那个 click 会被吞掉
   const press = useLongPress((el) => onLongPress?.(item, el.getBoundingClientRect()), () => onOpen(item))
@@ -292,11 +304,7 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
       {item.kind === 'video' && item.durationMs != null && (
         <span className="absolute right-1.5 bottom-1 text-[12px] leading-none font-semibold text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.6)]">{formatDuration(item.durationMs)}</span>
       )}
-      {item.favorite && (
-        <svg className="absolute bottom-1 left-1.5 drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)]" width="13" height="13" viewBox="0 0 24 24" fill="#fff">
-          <path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 2.8 4.5 6.5 4.5c2 0 3.5 1.1 4.3 2.6l1.2 2 1.2-2c.8-1.5 2.3-2.6 4.3-2.6 3.7 0 5.6 3.9 4.1 7.3C19.5 16.4 12 21 12 21z" />
-        </svg>
-      )}
+      {item.favorite && <FavoriteBadge />}
       {/* 选择模式下被选中的照片:右下角蓝色对勾圆圈(白边),和苹果相册一样 */}
       {mark && (
         <span className="absolute right-1.5 bottom-1.5 grid h-[21px] w-[21px] place-items-center rounded-full bg-[#007aff] text-white shadow-[0_0_0_1.5px_#fff,0_1px_4px_rgba(0,0,0,0.3)]">
@@ -924,7 +932,10 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
   useEffect(() => () => window.clearTimeout(expandTimer.current), [])
   // 相册打开动画放完(lean 变 false)后不一下补齐:一步多挂一点(当前档上下 0.5 → 1 → 2 → 3 屏,最后才挂另外两档),每步之间让出主线程。
   // 一次挂几百个格子在手机上要卡几百 ms,这期间 Safari 等不到边缘 touchstart 的 preventDefault,左边缘右滑就成了浏览器的返回
-  const [ramp, setRamp] = useState(lean ? 0 : RAMP_STEPS)
+  // 不在前台的网格(切到 Collections 时的 Library、被别的页盖住的)也按第一步来:只挂眼前这一屏,另外两档全卸掉,
+  // 不然好几个网格各挂着几百个格子一起占内存;回到前台时和打开相册一样一步步补齐
+  const thin = lean || !active
+  const [ramp, setRamp] = useState(thin ? 0 : RAMP_STEPS)
   // 照片列表刚取回来(之前一张都没有)时也从头分步挂:打开相册约 1 秒后列表才到,这时一下挂满几屏照片同样会卡住主线程,
   // 而用户往往正好在这时右滑返回。在渲染里直接改(不等 effect),这一帧就只挂第一步
   const hasItems = items.some((x) => x != null)
@@ -934,15 +945,15 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
     if (hasItems) setRamp(0)
   }
   useEffect(() => {
-    if (lean) {
+    if (thin) {
       setRamp(0)
       return
     }
     if (ramp >= RAMP_STEPS) return
     const t = window.setTimeout(() => setRamp((r) => r + 1), RAMP_MS)
     return () => window.clearTimeout(t)
-  }, [lean, ramp])
-  const step = lean ? 0 : ramp
+  }, [thin, ramp])
+  const step = thin ? 0 : ramp
   const ramping = step < RAMP_STEPS
   const fastTiles = scrubbing || pinchMode !== 'normal' || ramping
 
@@ -978,9 +989,9 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
     return map
   }, [layouts, view.cols, view.domScrollTop, view.anchorIdx, view.anchorRelY, viewH, width, getVisibleIndices, clampDOMScroll, scrubbing, pinchMode, pinchFrom, ramping, step])
 
-  // 预加载:当前档位里,离视口最近的 160 张(上下各约 8 屏)提前下载并解码,滑过去时直接有图
+  // 预加载:当前档位里,离视口最近的 PRELOAD_NEAR 张(上下各约 8 屏)提前下载并解码,滑过去时直接有图
   useEffect(() => {
-    if (!viewH || scrubbing) return // 拖滚动条时一路经过的地方不预加载(用不上,还和眼前的抢带宽),松手后再按停下的位置加载
+    if (!viewH || scrubbing || !active) return // 不在前台的网格不预加载;拖滚动条时一路经过的地方不预加载(用不上,还和眼前的抢带宽),松手后再按停下的位置加载
     const pos = layouts[cols].pos
     const top = view.domScrollTop - gridPad.current.top
     const center = top + viewH / 2
@@ -994,7 +1005,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
       near.push({ i, d: Math.abs(p.y + p.h / 2 - center) })
     }
     near.sort((x, y) => x.d - y.d)
-    const want = near.slice(0, 160).map(({ i }) => items[i]!.thumb)
+    const want = near.slice(0, PRELOAD_NEAR).map(({ i }) => items[i]!.thumb)
     // 跳到别处(拖进度条、Show in All Photos)后,原来那一带还没下载完的预加载取消掉,不和眼前要看的抢带宽
     const keep = new Set(want)
     for (const [url, img] of preloadPool) {
@@ -1003,7 +1014,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
       preloadPool.delete(url)
     }
     for (const url of want) preload(url)
-  }, [layouts, cols, view.domScrollTop, viewH, items, scrubbing])
+  }, [layouts, cols, view.domScrollTop, viewH, items, scrubbing, active])
 
 
   /** 将图层恢复为静止状态 */

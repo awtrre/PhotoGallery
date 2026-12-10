@@ -22,7 +22,10 @@ export type AnalysisState = {
   base: number | null // 这一批开始时已经分析了几张:进度按这一批算(这个页面里已分析的 + 还剩的),全部做完后又有新照片时重新开始一批
   running: boolean // 正在分析
   rows: Row[] // 最近分析的(新的在前)
-  error: string | null // 需要你处理的问题(比如页面代码过期)
+  error: string | null // 需要你处理的问题(比如页面代码过期、连续出错停下了)
+  failures: number // 这个页面里分析失败、还没点 Retry 的张数:有就把按钮变成叉(和上传失败一样)
+  halted: boolean // 连续出错 HALT_AFTER 次:停下不再往下算(不然后面每一张都报同样的错),点 Retry 才继续
+  unposted: number // 旧照片里已经算好、还没上报的张数(攒够 POST_EVERY 张才发):进度按算好一张走一点,不等上报
 }
 
 // 开 / 停记在本地:刷新页面、电脑插着电,第一次也要手动 Start,之后刷新才自动接着跑;Pause 了刷新也不会自己开始
@@ -41,7 +44,10 @@ const store = (k: string, v: boolean) => {
   } catch {}
 }
 const on0 = stored(ON_KEY)
-let state: AnalysisState = { total: null, pending: null, power: 'unknown', manual: on0, paused: !on0, acked: true, base: null, running: false, rows: [], error: null }
+let state: AnalysisState = { total: null, pending: null, power: 'unknown', manual: on0, paused: !on0, acked: true, base: null, running: false, rows: [], error: null, failures: 0, halted: false, unposted: 0 }
+/** 连续失败几张就停下 */
+const HALT_AFTER = 3
+let streak = 0 // 连续失败了几张
 const listeners = new Set<() => void>()
 const set = (patch: Partial<AnalysisState>) => {
   const was = state.pending
@@ -115,7 +121,7 @@ let busy = false
 let stopped = false // 代码版本过期等,不再跑
 
 // 点过 Start 才补旧照片;插着电时页面在后台也继续(不费电池),没插电(或拿不到电池状态)的页面切到后台就停
-const background = () => !stopped && state.manual && (state.power === 'charging' || !document.hidden)
+const background = () => !stopped && !state.halted && state.manual && (state.power === 'charging' || !document.hidden)
 
 async function fetchBlob(url: string): Promise<Blob> {
   const res = await fetch(url)
@@ -162,6 +168,7 @@ async function flush() {
       failed.add(r.id)
       patchRow(r.id, { status: 'failed', error: r.error })
     }
+    if (res.rejected.length) set({ failures: state.failures + res.rejected.length })
     if (res.rejected.some((r) => r.error.includes('模型版本'))) {
       stopped = true
       set({ error: 'The app was updated. Reload the page to continue analyzing.' })
@@ -169,7 +176,11 @@ async function flush() {
   } catch (e) {
     // 网络问题:这些照片下次还会出现在待分析里,不算失败
     for (const it of items) patchRow(it.asset_id, { status: 'failed', error: e instanceof ApiError ? e.message : 'Network unavailable' })
+    set({ failures: state.failures + items.length })
   } finally {
+    // 这一批已经发过了(存上的已经从待分析里扣掉):不再算作"算好没上报"
+    const backlogN = items.filter((it) => !uploaded.has(it.asset_id)).length
+    if (backlogN) set({ unposted: Math.max(0, state.unposted - backlogN) })
     for (const it of items) {
       inFlight.delete(it.asset_id)
       uploaded.delete(it.asset_id)
@@ -178,6 +189,7 @@ async function flush() {
 }
 
 async function nextJob(): Promise<Job | null> {
+  if (state.halted) return null
   const up = uploads.shift()
   if (up) return up
   if (!background()) return null
@@ -232,11 +244,23 @@ async function pump() {
         const out = await runWorker(thumb, preview)
         buffer.push({ asset_id: item.id, clip_model: A.CLIP_MODEL, face_model: A.FACE_MODEL, ...out })
         if (job.thumb) uploaded.add(item.id)
+        else set({ unposted: state.unposted + 1 })
         patchRow(item.id, { status: 'done', faces: out.faces.length })
+        streak = 0
       } catch (e) {
         inFlight.delete(item.id)
         failed.add(item.id)
-        patchRow(item.id, { status: 'failed', error: e instanceof Error ? e.message : String(e) })
+        const msg = e instanceof Error ? e.message : String(e)
+        patchRow(item.id, { status: 'failed', error: msg })
+        streak++
+        set({ failures: state.failures + 1 })
+        if (streak >= HALT_AFTER) {
+          // 连着几张都失败,多半是同一个原因(模型没下载下来、Worker 被系统杀掉……):停下,等你看过再点 Retry
+          set({ halted: true, error: `Stopped after ${HALT_AFTER} failures in a row: ${msg}` })
+          for (const r of ahead) inFlight.delete(r.job.item.id) // 已经预取的几张放回去,下次还会取到
+          ahead.length = 0
+          break
+        }
       }
       if (buffer.length >= A.POST_EVERY || (!uploads.length && !background())) await flush()
     }
@@ -245,7 +269,7 @@ async function pump() {
     busy = false
     set({ running: false })
     // 停下来的这段时间里又有新上传的
-    if (uploads.length) void pump()
+    if (uploads.length && !state.halted) void pump() // 停下了(连续出错)就等 Retry,不然这里会一直空转
   }
 }
 
@@ -261,6 +285,16 @@ export function setManual(on: boolean) {
   store(ON_KEY, on)
   set({ manual: on, paused: !on })
   if (on) void pump()
+}
+/** 面板里的 Retry:失败的照片重新排进待分析,停下的接着跑,按钮的叉消失 */
+export function retryFailed() {
+  failed.clear()
+  streak = 0
+  exhausted = false
+  cursor = null
+  backlog = []
+  set({ failures: 0, halted: false, error: stopped ? state.error : null, rows: state.rows.filter((r) => r.status !== 'failed') })
+  void pump()
 }
 /** 现在是不是在(或会)自动补旧照片:面板按钮显示 Pause 还是 Start */
 export const backgroundOn = (s: AnalysisState) => s.manual

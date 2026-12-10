@@ -6,7 +6,7 @@ import { usePageShell, type PageZoom } from '../shared/usePageShell'
 import { ZoomCover, ZoomVeil } from '../shared/ZoomParts'
 import { Chevron } from '../../icons'
 import { softShadow } from '../../glassStyle'
-import type { AlbumSummary, PhotoQuery } from '../../../api/types'
+import type { AlbumSummary, Item, PhotoQuery } from '../../../api/types'
 import TripConfirmSheet from './TripConfirmSheet'
 import AlbumTile, { type LongPressInfo, type OpenFrom } from '../albums/AlbumTile'
 
@@ -33,7 +33,7 @@ export default function TripsPage({
   /** 长按:浮起封面预览(没有菜单) */
   onLongPress: (face: AlbumSummary, info: LongPressInfo) => void
   /** 确认(带名字)或否掉一次可能的旅行 */
-  onDecide: (face: AlbumSummary, decision: { trip: true; name: string; exclude: string[] } | { trip: false }) => void
+  onDecide: (face: AlbumSummary, decision: { trip: true; name: string; exclude: string[]; cover?: Item } | { trip: false }) => void
   /** 这次旅行的照片(和点进去看到的一样)和第一天中午的时间(找附近地点的参考) */
   tripQuery: (face: AlbumSummary) => PhotoQuery | null
   blocked?: () => boolean
@@ -95,7 +95,7 @@ export default function TripsPage({
           face={naming}
           query={namingQuery}
           onClose={() => setNaming(null)}
-          onSave={(name, exclude) => onDecide(naming, { trip: true, name, exclude })}
+          onSave={(name, exclude, cover) => onDecide(naming, { trip: true, name, exclude, cover })}
         />
       )}
       <ZoomCover cover={cover} face={zoom?.face} />

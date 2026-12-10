@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
 import type { Item, MapItem } from '../../api/types'
 import { api } from '../../api/client'
+import { broadcastItems } from '../../lib/itemEvents'
 import { flagChanges } from '../../lib/flags'
 import Header from '../common/Header'
 import PhotoGrid, { type PhotoGridHandle, type TileRect } from '../PhotoGrid'
@@ -210,24 +211,25 @@ export default function MapGroup({
   const bulk = async (kind: 'favorite' | 'archived', value: boolean) => {
     const list = selectedItems
     const ids = list.map((i) => i.id)
+    // 先在本地改好,再分批请求;失败就提示,并把这一组恢复成改之前的
+    const before = items
+    const changes = flagChanges(kind, value)
+    const gone = new Set<string>()
+    for (const it of list) {
+      patch(it.id, changes)
+      if (!notArchived({ ...it, ...changes })) {
+        remove(it.id)
+        gone.add(it.id)
+      }
+    }
+    if (gone.size) setSelected((prev) => new Set([...prev].filter((id) => !gone.has(id)))) // 归档掉的不在地图上了,也不再算选中
+    broadcastItems(list, changes)
     try {
-      for (let i = 0; i < ids.length; i += 100) {
-        const part = ids.slice(i, i + 100)
-        if (kind === 'favorite') await api.favorite(part, value)
-        else await api.archive(part, value)
-      }
-      const changes = flagChanges(kind, value)
-      const gone = new Set<string>()
-      for (const it of list) {
-        patch(it.id, changes)
-        if (!notArchived({ ...it, ...changes })) {
-          remove(it.id)
-          gone.add(it.id)
-        }
-      }
-      if (gone.size) setSelected((prev) => new Set([...prev].filter((id) => !gone.has(id)))) // 归档掉的不在地图上了,也不再算选中
+      await (kind === 'favorite' ? api.favorite(ids, value) : api.archive(ids, value)) // 超过 100 个 api 里自动分批
     } catch (e) {
       flash(errText(e))
+      setItems(before)
+      setViewList(before)
     }
   }
 
@@ -378,7 +380,7 @@ export default function MapGroup({
       />
       {addingSel && (
         <div className="fixed inset-0 z-[65]">
-          <AddToAlbumSheet photos={selectedItems} onDone={() => {}} onClose={() => setAddingSel(false)} />
+          <AddToAlbumSheet photos={selectedItems} onDone={() => {}} onError={flash} onClose={() => setAddingSel(false)} />
         </div>
       )}
       <ConfirmSheet

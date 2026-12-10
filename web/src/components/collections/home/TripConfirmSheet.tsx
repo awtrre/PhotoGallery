@@ -25,12 +25,14 @@ export default function TripConfirmSheet({
   /** 这几天的照片(和点进去看到的一样) */
   query: PhotoQuery
   onClose: () => void
-  onSave: (name: string, exclude: string[]) => void
+  /** cover:这次自己选的封面(没换就是 undefined) */
+  onSave: (name: string, exclude: string[], cover?: Item) => void
 }) {
   const [all, setAll] = useState<Item[] | null>(null)
   const [kept, setKept] = useState<Item[] | null>(null) // null = 全部(还没动过)
-  const [picker, setPicker] = useState(false)
-  const want = useRef(false) // 照片还没取到时点了选照片:取到后再打开(按钮一直是蓝的,不从灰变蓝)
+  const [picker, setPicker] = useState<false | 'photos' | 'cover'>(false)
+  const [cover, setCover] = useState<Item | null>(null) // 这次选的封面(null = 没动)
+  const want = useRef<false | 'photos' | 'cover'>(false) // 照片还没取到时点了选照片:取到后再打开(按钮一直是蓝的,不从灰变蓝)
   const editing = initialName !== undefined
   const [name, setName] = useState(initialName ?? '')
   const [err, setErr] = useState('')
@@ -41,7 +43,7 @@ export default function TripConfirmSheet({
       .then((items) => {
         if (!live) return
         setAll(items)
-        if (want.current) setPicker(true)
+        if (want.current) setPicker(want.current)
       })
       .catch((e) => live && setErr(e instanceof Error ? e.message : String(e)))
     return () => {
@@ -53,22 +55,25 @@ export default function TripConfirmSheet({
   const out = all && keptIds ? all.filter((i) => !keptIds.has(i.id)).map((i) => i.id) : []
   const finalName = name.trim()
   const renamed = !!finalName && finalName !== (initialName ?? '')
-  const canSave = (!kept || kept.length > 0) && (editing ? renamed || out.length > 0 : !!finalName)
-  // 封面:原来的封面还在就用它,移出了就用留下的第一张
-  const shown = !keptIds || (face.cover && keptIds.has(face.cover.id)) ? face.cover?.thumb : kept?.[0]?.thumb
+  // 选的封面后来又被取消勾了:不算
+  const myCover = cover && (!keptIds || keptIds.has(cover.id)) ? cover : null
+  const canSave = (!kept || kept.length > 0) && (editing ? renamed || out.length > 0 || !!myCover : !!finalName)
+  // 封面:自己选的 > 原来的封面还在就用它 > 移出了就用留下的第一张
+  const shown = myCover ? myCover.thumb : !keptIds || (face.cover && keptIds.has(face.cover.id)) ? face.cover?.thumb : kept?.[0]?.thumb
+  const open = (which: 'photos' | 'cover') => (all ? setPicker(which) : (want.current = which))
 
-  const save = () => onSave(editing && !renamed ? '' : finalName, out)
+  const save = () => onSave(editing && !renamed ? '' : finalName, out, myCover ?? undefined)
 
   return (
     <>
-      <EditSheet canSave={canSave} onSave={save} onClose={onClose} busy={() => picker}>
+      <EditSheet canSave={canSave} onSave={save} onClose={onClose} busy={() => !!picker}>
         {(dismiss) => (
           <div className="flex flex-col items-center">
-            <EditCover onChange={() => (all ? setPicker(true) : (want.current = true))} className={shown ? 'bg-black/[0.06] dark:bg-white/10' : EMPTY_COVER}>
+            <EditCover onChange={() => open('cover')} className={shown ? 'bg-black/[0.06] dark:bg-white/10' : EMPTY_COVER}>
               {shown && <img src={shown} alt="" className="h-full w-full object-cover" draggable={false} />}
             </EditCover>
             {/* 和新建相册一样:Select Photos(在这次旅行的照片里取消勾选不要的) */}
-            <EditPill onClick={() => (all ? setPicker(true) : (want.current = true))}>Select Photos</EditPill>
+            <EditPill onClick={() => open('photos')}>Select Photos</EditPill>
             <NameField
               value={name}
               onChange={setName}
@@ -85,7 +90,21 @@ export default function TripConfirmSheet({
         )}
       </EditSheet>
 
-      {picker && all && (
+      {picker === 'cover' && all && (
+        // 换封面:单选,只在这次旅行(留下的)照片里选,和相册的选封面一样
+        <PhotoPicker
+          level={2}
+          single
+          pool={kept ?? all}
+          initialSelected={myCover ? [myCover] : []}
+          onClose={() => setPicker(false)}
+          onConfirm={(items) => {
+            setCover(items[0] ?? null)
+            setPicker(false)
+          }}
+        />
+      )}
+      {picker === 'photos' && all && (
         <PhotoPicker
           level={2}
           pool={all}

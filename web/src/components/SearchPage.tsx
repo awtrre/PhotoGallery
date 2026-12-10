@@ -12,6 +12,8 @@ import { usePhotoMenu } from './photoMenu/usePhotoMenu'
 import { softShadow } from './glassStyle'
 import ScrollBar from './common/ScrollBar'
 import { useSwipeBack } from './common/useSwipeBack'
+import SearchCollections from './SearchCollections'
+import PillButton from './common/PillButton'
 import { BAR_BOTTOM, BAR_X, KB_DOCK, ViewportLayer } from './common/KeyboardSafe'
 
 export type SearchScope = 'photos' | 'collections'
@@ -195,7 +197,7 @@ function PhotoResults({
   )
 }
 
-export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary }: { onClose: () => void; onOpenPhoto?: React.ComponentProps<typeof PhotoGrid>['onOpen']; onShowInLibrary?: (item: Item) => void }) {
+export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOpenCollection }: { onClose: () => void; onOpenPhoto?: React.ComponentProps<typeof PhotoGrid>['onOpen']; onShowInLibrary?: (item: Item) => void; /** Collections 结果里点了一个(相册 id / person:id / trip:id / memory:id / pill:名字) */ onOpenCollection?: (id: string) => void }) {
   const [scope, setScope] = useState<SearchScope>('photos')
   const [input, setInput] = useState('')
   const [q, setQ] = useState('')
@@ -321,7 +323,9 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary }: { 
     // 外层铺满整个屏幕当不透明底,键盘/联想栏上方露出的缝隙不会再透出 Library;内层跟着可视视口走(见 KeyboardSafe)
     <ViewportLayer layerRef={swipe.root} className="z-40 bg-white dark:bg-black" innerClassName="overflow-hidden" innerStyle={GRID_VARS}>
         {/* 结果区 */}
-        {/* Collections 先留空(以后再接相册集的搜索) */}
+        {hasQuery && scope === 'collections' && (
+          <SearchCollections q={q} renderCount={(text) => <CountRow text={text} />} onOpen={(id) => (remember(q), onOpenCollection?.(id))} />
+        )}
         {hasQuery && scope === 'photos' && (
           <PhotoResults key={q} q={q} opts={opts} gridRef={gridRef} onColsChange={setCols} onCover={onCover} onEmpty={onEmpty} onOpen={(...args) => (remember(q), onOpenPhoto?.(...args))} onShowInLibrary={onShowInLibrary && ((item) => (remember(q), onShowInLibrary(item)))} />
         )}
@@ -329,14 +333,12 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary }: { 
         {/* 还没输入:最近搜索,带封面 */}
         {!hasQuery && <ScrollBar scroller={homeRef} />}
         {!hasQuery && (
-          <div ref={homeRef} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'calc(var(--k-safe-area-top) + 72px)', paddingBottom: 'calc(var(--grid-bottom) + var(--kb-pad, 0px))' }}>
+          <div ref={homeRef} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'calc(var(--k-safe-area-top) + 66px)', paddingBottom: 'calc(var(--grid-bottom) + var(--kb-pad, 0px))' }}>
             {recents.length > 0 && (
               <>
-                <div className="flex items-center justify-between gap-3 px-5">
+                <div className="flex h-[44px] items-center justify-between gap-3 px-5">
                   <h2 className="min-w-0 text-[22px] font-bold text-black dark:text-white">Recents</h2>
-                  <button className="text-primary shrink-0 rounded-full bg-black/5 px-4 py-2 text-[17px] font-medium dark:bg-white/10" onClick={clearRecents}>
-                    Clear
-                  </button>
+                  <PillButton onClick={clearRecents}>Clear</PillButton>
                 </div>
                 <div data-hscroll className="mt-3 flex gap-3 overflow-x-auto overscroll-x-contain px-5 pb-3">
                   {recents.map((r) => (
@@ -363,7 +365,7 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary }: { 
         {/* 顶部:大标题 + (有关键词时)分段控件 */}
         <div data-chrome className={`pointer-events-none absolute inset-x-0 top-0 z-30 pt-[var(--k-safe-area-top)] pb-2 ${gradient}`}>
           <div className="flex h-14 items-center justify-between px-4">
-            <h1 className="text-[34px] leading-none font-bold tracking-tight text-black dark:text-white">Search</h1>
+            <h1 className="pl-1 text-[34px] leading-none font-bold tracking-tight text-black dark:text-white">Search</h1>
             {showMenu && (
               <Glass
                 component="button"

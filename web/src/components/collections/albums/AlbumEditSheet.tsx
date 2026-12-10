@@ -33,7 +33,8 @@ export default function AlbumEditSheet({
   /** 第几层 sheet(在另一个 sheet 上面打开的是 2,顶边再低一点);里面再打开的选照片页比它再低一层 */
   level?: number
   onClose: () => void
-  onSaved: (album: { id: string; name: string }) => void
+  /** cover:这次换的封面;added:这次加了几张(已有的相册是先显示、后台存的) */
+  onSaved: (album: { id: string; name: string; cover?: { id: string; thumb: string }; added?: number }) => void
 }) {
   const edit = mode.type === 'edit' ? mode.album : null
   const [name, setName] = useState(edit?.name ?? '')
@@ -97,12 +98,13 @@ export default function AlbumEditSheet({
         id = res.album.id
         if (cover) await api.albumCover(id, cover.id)
       } else {
+        // 已有的相册:改动进发件箱,马上关掉(界面先按新的显示,断网也会在恢复后存上)
         id = edit.id
-        if (finalName !== edit.name) await api.renameAlbum(id, finalName)
-        if (added.length) await api.albumAdd(id, added.map((i) => i.id))
-        if (cover) await api.albumCover(id, cover.id)
+        if (finalName !== edit.name) void api.renameAlbum(id, finalName).catch(() => {})
+        if (added.length) void api.albumAdd(id, added.map((i) => i.id)).catch(() => {})
+        if (cover) void api.albumCover(id, cover.id).catch(() => {})
       }
-      onSaved({ id, name: finalName })
+      onSaved({ id, name: finalName, cover: cover ? { id: cover.id, thumb: cover.thumb } : undefined, added: added.length })
     } catch (e) {
       setErr(errText(e))
       setBusy(false)

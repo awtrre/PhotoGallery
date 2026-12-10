@@ -69,10 +69,29 @@ export function usePins(active: boolean) {
     [reload],
   )
   /** 智能集合换封面(Make Key Photo、⋯ 里选封面) */
-  const setCover = useCallback(async (id: string, assetId: string | null) => {
+  // 先换成这张(不等后端);恢复默认(null)时要等后端算出是哪张
+  const setCover = useCallback(async (id: string, asset: { id: string; thumb: string } | null) => {
+    if (asset) {
+      const list = readPins() ?? []
+      apply(list.map((p) => (p.id === id && 'cover' in p ? { ...p, cover: { id: asset.id, thumb: asset.thumb } } : p)))
+    }
     const my = ++seq.current
-    const r = await api.pinCover(id, assetId)
-    if (alive.current && my === seq.current) apply(r.pins)
+    try {
+      const r = await api.pinCover(id, asset?.id ?? null)
+      if (alive.current && my === seq.current) apply(r.pins)
+    } catch (e) {
+      if (alive.current && my === seq.current) void reload()
+      throw e
+    }
+  }, [reload])
+  /** 只在本地拿掉一项(后端那边已经跟着删了,比如删掉相册时),不发请求 */
+  const drop = useCallback((id: string) => {
+    seq.current++ // 正在路上的旧请求回来时不再盖掉
+    setPins((list) => {
+      const next = list.filter((p) => p.id !== id)
+      keep(next)
+      return next
+    })
   }, [])
-  return { pins, loaded, error, reload, save, setCover }
+  return { pins, loaded, error, reload, save, setCover, drop }
 }

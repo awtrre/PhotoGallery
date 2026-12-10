@@ -1,7 +1,9 @@
 import { createLift, type Lift } from '../common/chrome'
+import { fromHomeBar } from '../common/edgeBack'
 import { lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { flagChanges } from '../../lib/flags'
 import { api } from '../../api/client'
+import { broadcastItems } from '../../lib/itemEvents'
 import type { Item, Location, MapItem, PhotoDetail } from '../../api/types'
 import type { PhotoGridHandle, TileRect } from '../PhotoGrid'
 import { ArchiveIcon, TrashIcon, Chevron, Ellipsis, HeartIcon, Info, LivePhotoIcon, NotPersonIcon, PauseFill, PlayFill, ProgressRing, Share, SpeakerSlash, SpeakerWave } from '../icons'
@@ -379,6 +381,10 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
   const liveRef = useRef<HTMLVideoElement>(null)
   const toastTimer = useRef(0)
   const liveModeRef = useRef<LiveMode>('off')
+  /** 视频层现在是不是露着(liveMode 状态不是 off;冻结在某一帧时 liveModeRef 已经是 off,但画面还在) */
+  const liveUpRef = useRef(false)
+  /** 放大时调用:Live 停下并淡回静态照片(见 paint) */
+  const zoomStopLiveRef = useRef<() => void>(() => {})
   const peekTimer = useRef(0)
   const peekEnd = useRef(0) // 自动播放停在哪一秒(封面那一帧)
   const peekedOnce = useRef(false) // 打开后第一张马上播;之后翻到的要停稳再播
@@ -497,6 +503,8 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       if (r <= 8) onNearStart?.()
     }
     const ci = idxRef.current
+    // 放大了(双指、双击、触控板)就不让 Live 接着播:停下并淡回静态照片(放大看的是照片本身,视频 / 冻结帧分辨率不够)
+    if (s.z > 1.01 && (liveModeRef.current !== 'off' || liveUpRef.current)) zoomStopLiveRef.current()
     // 放大后翻到别的照片:放大的那张完全滑出去之后还原
     if (s.zi !== ci && Math.abs(s.pos - s.zi) >= 0.99) {
       s.z = 1
@@ -590,11 +598,15 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
           const ix = Math.max(0, (F.w - b.w / k) / 2)
           const iy = Math.max(0, (F.h - b.h / k) / 2)
           frame.style.clipPath = `inset(${iy}px ${ix}px round ${b.r / k}px)`
-          frame.style.setProperty('-webkit-mask-box-image', 'none')
-        } else if (frame.style.clipPath) {
-          frame.style.clipPath = ''
-          frame.style.removeProperty('-webkit-mask-box-image')
-        }
+        } else if (frame.style.clipPath) frame.style.clipPath = ''
+        // 没有圆角时(放大、平时铺在屏幕上)不挂连续圆角的遮罩:遮罩要按框的大小整块画,放大 4、5 倍时框有几千像素宽,
+        // 手机 Safari 给遮罩开的图层能有上百 MB,放大时偶发整页崩溃就是它。只有下拉关闭时带圆角才需要
+        const masked = !flying && (F ? b.r / k : b.r) >= 0.5
+        if (masked) frame.style.removeProperty('-webkit-mask-box-image')
+        else frame.style.setProperty('-webkit-mask-box-image', 'none')
+        // 放大时 Live 的视频和冻结帧整个摘掉(display: none):视频是单独的合成层,挂在放大了几倍的框里会把整个框也拖成一个巨大的合成层
+        if (item.kind === 'live' && i === s.zi && s.z > 1.01) frame.dataset.zoomed = '1'
+        else delete frame.dataset.zoomed
       }
     })
 
@@ -964,6 +976,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
   const setLive = (m: LiveMode) => {
     window.clearTimeout(peekTimer.current)
     liveModeRef.current = m
+    liveUpRef.current = m !== 'off'
     setLiveModeState(m)
     setLiveShown(false)
     const v = liveRef.current
@@ -997,6 +1010,9 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       else go()
     }
   }
+  useLayoutEffect(() => {
+    zoomStopLiveRef.current = () => setLive('off')
+  })
   /** 开始拖动(翻页、拉详情)、捏合、打开详情时停掉正在播的 Live:就停在当前这一帧,不切回封面(切回去很突兀);
    *  只改 ref、不改 state,不让整个查看器在手势开始那一刻重新渲染(iOS 上翻页会卡一下)。之后翻走了,这张的视频自然就隐藏了 */
   const freezeLive = () => {
@@ -1043,7 +1059,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       const s = S.current
       if (liveModeRef.current === 'hold') return
       // 看位置不看动画有没有走完:翻页动画最后那一截(先快后慢的尾巴)照片其实已经不动了,不用等它
-      const settled = touching.current === 0 && Math.abs(s.pos - idxRef.current) < 0.01 && s.d <= 0.01 && performance.now() - lastWheel.current > 250
+      const settled = touching.current === 0 && Math.abs(s.pos - idxRef.current) < 0.01 && s.d <= 0.01 && s.z <= 1.01 && performance.now() - lastWheel.current > 250
       calm = settled ? calm + 1 : 0
       if (calm < (opening ? 1 : 3)) {
         t = window.setTimeout(check, 40) // 打开查看器时马上播;翻页后照片落定(离终点不到 1% 屏宽)再等约 0.1 秒就播,滑动过程中不播
@@ -1057,6 +1073,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       window.clearTimeout(t)
       window.clearTimeout(peekTimer.current)
       liveModeRef.current = 'off'
+      liveUpRef.current = false
       setLiveModeState('off')
       setLiveShown(false)
     }
@@ -1243,6 +1260,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
 
     const down = (e: PointerEvent) => {
       if (s.busy) return
+      if (!pts.size && fromHomeBar(e)) return // 从 Home 指示条上滑:让系统退出,查看器不跟着动
       if (e.pointerType === 'mouse' && e.button !== 0) return
       if (e.pointerType === 'mouse') pts.clear() // 鼠标只有一个指针:清掉没收到抬起事件而残留的旧记录
       stage.setPointerCapture(e.pointerId)
@@ -1779,8 +1797,10 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
     const gone = !!keep && !keep({ ...item, ...changes })
     if (gone && s.busy) return
     onPatch(item.id, changes)
+    broadcastItems([item], changes) // 别的列表(Library、Favorites、Archive……)也跟着变
     ;(kind === 'favorite' ? api.favorite : api.archive)([item.id], next).catch((e) => {
       onPatch(item.id, { archived: item.archived, favorite: item.favorite })
+      broadcastItems([{ ...item, ...changes }], { archived: item.archived, favorite: item.favorite })
       say(e instanceof Error ? e.message : kind === 'favorite' ? 'Couldn’t update favorite' : 'Couldn’t update')
     })
     if (gone) vanish(item)
@@ -1876,13 +1896,30 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
   const saveCaption = (text: string) => {
     if (!cur) return
     const id = cur.id
-    api.caption(id, text).then((r) => patchDetail(id, { caption: r.caption })).catch((e) => say(e instanceof Error ? e.message : 'Couldn’t save caption'))
+    // 先显示,存好后换成服务端整理过的;失败就改回去
+    const before = details[id]?.caption
+    patchDetail(id, { caption: text.trim() })
+    api
+      .caption(id, text)
+      .then((r) => patchDetail(id, { caption: r.caption }))
+      .catch((e) => {
+        patchDetail(id, { caption: before ?? '' })
+        say(e instanceof Error ? e.message : 'Couldn’t save caption')
+      })
   }
   const submitDate = async (ms: number) => {
     if (!cur) return
-    await api.takenAt(cur.id, ms)
-    onPatch(cur.id, { takenAt: ms })
+    // 先改好、关掉弹窗,再存;失败就改回去
+    const item = cur
+    const { id, takenAt } = item
+    onPatch(id, { takenAt: ms })
+    broadcastItems([item], { takenAt: ms })
     setDialog(null)
+    api.takenAt(id, ms).catch((e) => {
+      onPatch(id, { takenAt })
+      broadcastItems([{ ...item, takenAt: ms }], { takenAt })
+      say(e instanceof Error ? e.message : 'Couldn’t adjust the date')
+    })
   }
   const submitLocation = async (loc: Location | null) => {
     if (!cur) return
@@ -1892,6 +1929,8 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
     // 搜索结果里的「区」其实常是街道(Photon 的数据),保存后服务端会换成真正的区和所在区域:等它回来之前先不显示这两项,免得闪一下错的
     const shown = loc && { ...loc, district: undefined, area: undefined }
     patchDetail(id, { location: shown, coords: loc?.lat != null && loc.lon != null ? { lat: loc.lat, lon: loc.lon } : null })
+    const item = cur
+    broadcastItems([item], { location: shown }) // 列表里的地名(别的地方打开这张时顶部显示的)
     setDialog(null)
     api
       .location(id, loc)
@@ -1899,6 +1938,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       .then(() => api.detail(id).then((r) => setDetails((m) => ({ ...m, [id]: r }))))
       .catch((e) => {
         if (before) setDetails((m) => ({ ...m, [id]: before }))
+        broadcastItems([{ ...item, location: shown }], { location: item.location ?? null })
         say(e instanceof Error ? e.message : 'Couldn’t adjust the location')
       })
   }
@@ -2105,6 +2145,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
       {dialog === 'album' && (
         <AddToAlbumSheet
           photos={[cur]}
+          onError={say}
           onClose={() => setDialog(null)}
           onDone={() => {
             const id = cur.id
@@ -2131,6 +2172,7 @@ const CSS = `
 .vwr-root{--viewer-fill-contrast:#fff}
 .vwr-root [data-off],.vwr-root [data-off] *{pointer-events:none !important}
 .vwr-root video[data-frozen]{visibility:hidden}
+.vwr-root [data-frame][data-zoomed] video,.vwr-root [data-frame][data-zoomed] canvas{display:none}
 .vwr-menu{--viewer-menu-bg:#f3f3f1}
 @media (prefers-color-scheme: dark){.vwr-root{--viewer-fill-contrast:#000}.vwr-menu{--viewer-menu-bg:#2b2b2d}}
 `

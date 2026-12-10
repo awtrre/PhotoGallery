@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Glass } from 'konsta/react'
 import type { Item } from '../../api/types'
-import type { TileRect } from '../PhotoGrid'
+import { FavoriteBadge, type TileRect } from '../PhotoGrid'
+import { tapProps } from '../common/tap'
 import { AddToAlbum, AllItemsIcon, ArchiveIcon, Copy, NotPersonIcon, HeartIcon, PhotoIcon, Share, TrashIcon } from '../icons'
 import { softShadow } from '../glassStyle'
 import { MenuDivider, MenuRow } from '../collections/shared/Overlays'
@@ -54,7 +55,7 @@ function snapBox(b: { left: number; top: number; width: number; height: number }
 
 export function TopButton({ icon, label, danger, onClick }: { icon: ReactNode; label: string; danger?: boolean; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className={`flex h-[72px] flex-1 flex-col items-center justify-center gap-1 sq-16 text-[15px] font-medium active:bg-black/5 dark:active:bg-white/10 ${danger ? 'text-[#ff3b30]' : ''}`}>
+    <button type="button" {...tapProps(onClick)} className={`flex h-[72px] flex-1 flex-col items-center justify-center gap-1 sq-16 text-[15px] font-medium active:bg-black/5 dark:active:bg-white/10 ${danger ? 'text-[#ff3b30]' : ''}`}>
       {icon}
       {label}
     </button>
@@ -78,10 +79,12 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
   const [opening, setOpening] = useState<'no' | 'opening' | 'launched'>('no')
   const stopWaiting = useRef(() => {})
   const [prevTarget, setPrevTarget] = useState(target)
+  const [fav, setFav] = useState<boolean | null>(null) // 菜单里点了收藏 / 取消收藏:缩回格子的照片上马上画上(去掉)小爱心
   if (target !== prevTarget) {
     setPrevTarget(target)
     setSharp(false)
     setOpening('no')
+    setFav(null)
   }
   const onCloseRef = useLatest(onClose)
 
@@ -210,6 +213,7 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
               onLoad={() => setSharp(true)}
               className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${sharp ? 'opacity-100' : 'opacity-0'}`}
             />
+            {leaving && (fav ?? item.favorite) && <FavoriteBadge />}
           </div>
           {variant !== 'preview' && actions && (
             <Glass
@@ -222,7 +226,12 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
               <>
                   <div className="flex">
                     <TopButton icon={<Share size={26} />} label="Share" onClick={run(actions.share)} />
-                    <TopButton icon={<HeartIcon size={26} filled={item.favorite} />} label={item.favorite ? 'Unfavorite' : 'Favorite'} onClick={run(actions.favorite)} />
+                    <TopButton icon={<HeartIcon size={26} filled={item.favorite} />} label={item.favorite ? 'Unfavorite' : 'Favorite'} onClick={() => {
+                      // 收藏不用等照片缩回去再做:点下去就改(格子、别的列表马上跟着变),缩回去的照片上也马上有 / 没有小爱心
+                      setFav(!item.favorite)
+                      actions.favorite()
+                      close()
+                    }} />
                     <TopButton icon={<ArchiveIcon size={26} />} label={item.archived ? 'Unarchive' : 'Archive'} danger={!item.archived} onClick={run(actions.archive)} />
                   </div>
                   <MenuDivider />

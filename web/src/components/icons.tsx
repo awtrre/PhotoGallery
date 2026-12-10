@@ -104,17 +104,25 @@ export const SquareGridIcon = (p: IconProps) => (
   </Svg>
 )
 
-/** 圆形进度环(上传按钮、查看器的分享按钮共用):progress 0..1,最少显示一小段,表示已经开始 */
+/** 圆形进度环(上传、分析按钮、查看器的分享按钮共用):progress 0..1。0 时只有淡淡的底圈,一点弧都没有(圆头线长度为 0 也会画出一个点,所以干脆不画) */
 export const ProgressRing = ({ progress, size = 24, className }: IconProps & { progress: number }) => {
   const R = 8.5
   const C = 2 * Math.PI * R
+  const p = Math.min(1, Math.max(0, progress))
   return (
     <svg className={className ?? 'pointer-events-none'} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round">
       <circle cx="12" cy="12" r={R} opacity="0.2" />
-      <circle cx="12" cy="12" r={R} transform="rotate(-90 12 12)" strokeDasharray={C} strokeDashoffset={C * (1 - Math.max(progress, 0.04))} style={{ transition: 'stroke-dashoffset 0.3s' }} />
+      {p > 0 && <circle cx="12" cy="12" r={R} transform="rotate(-90 12 12)" strokeDasharray={C} strokeDashoffset={C * (1 - p)} style={{ transition: 'stroke-dashoffset 0.3s' }} />}
     </svg>
   )
 }
+
+/** 圆形按钮里的结果标记(上传、分析按钮共用):失败 = 叉,完成 = 勾。颜色跟着文字色走(白底黑、深色模式白) */
+export const StatusMark = ({ kind, size = 20 }: { kind: 'failed' | 'done'; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.6} strokeLinecap="round" strokeLinejoin="round">
+    <path d={kind === 'failed' ? 'M6 6l12 12M18 6 6 18' : 'm5 12.5 4.5 4.5L19 7.5'} />
+  </svg>
+)
 
 // =============================== 查看器 / 菜单 ===============================
 // 下面这些接受 svg 的全部属性(stroke、fill、strokeWidth……)

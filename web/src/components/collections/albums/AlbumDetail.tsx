@@ -9,6 +9,7 @@ import PhotoViewer from '../../viewer/PhotoViewer'
 import { ArchiveIcon, Chevron, EditSquareIcon, Ellipsis, Magnifier, PhotoIcon, PlusIcon, ProgressRing, Share, TrashIcon, XMark } from '../../icons'
 import { softShadow } from '../../glassStyle'
 import { api } from '../../../api/client'
+import { broadcastItems } from '../../../lib/itemEvents'
 import type { AlbumSummary, Item, PhotoQuery, TimelineSource } from '../../../api/types'
 import { albumQuery, fetchAlbumItems, fetchPhotoItems } from '../../../hooks/useAlbums'
 import { useTimeline, useViewerList } from '../../../hooks/useTimeline'
@@ -106,7 +107,7 @@ export default function AlbumDetail({
 }) {
   const addedSort = !smart || smart.collection === 'favorite' || smart.collection === 'archive'
   // 排序每个相册 / 智能集合各记各的(智能集合的 album.id 就是 favorites、videos……)
-  const { opts: chosen, patchOpts } = useLibraryOptions(undefined, { key: `${smart ? 'smart' : 'album'}:${album.id}`, allowAdded: addedSort }, 'gallery.square.album')
+  const { opts: chosen, patchOpts } = useLibraryOptions(undefined, { key: `${smart ? 'smart' : 'album'}:${album.id}`, allowAdded: addedSort, fallback: smart?.defaultSort }, 'gallery.square.album')
   // 智能集合:始终勾着的那项盖在用户选的上面(类型锁住时别的类型本来就选不了;截图集合里不能隐藏截图)
   const [searching, setSearching] = useState(false)
   const [q, setQ] = useState('')
@@ -116,7 +117,15 @@ export default function AlbumDetail({
   const gridRef = useRef<PhotoGridHandle>(null)
   // 时间线:按位置加载,和瀑布流一样可以从任意位置开始、往上往下都按需加载
   const src = useMemo<TimelineSource>(() => (smart ? { kind: 'photos', query: query as PhotoQuery } : { kind: 'album', albumId: album.id, query }), [smart, album.id, query])
-  const photos = useTimeline(src, { snapshot: () => gridRef.current?.snapshot() ?? null })
+  // 别处改了照片:跟着改;Favorites / Archive 里新收藏 / 归档的插进来,相册里新加进来的插进来
+  const photos = useTimeline(src, {
+    snapshot: () => gridRef.current?.snapshot() ?? null,
+    follow: {
+      keep: (i) => keepInList(i),
+      accept: (smart?.collection === 'favorite' || smart?.collection === 'archive') && !opts.types.length && !opts.notInAlbum ? (i) => keepInList(i) : undefined,
+      albumId: smart ? undefined : album.id,
+    },
+  })
   const { items: slots, total, loading, error, patch, remove, retry, reload } = photos
   // 相册被外面改过(加了照片、改了封面……):重新取一遍,屏幕上的照片留在原位
   const firstVersion = useRef(version)
@@ -167,15 +176,22 @@ export default function AlbumDetail({
         remove([item.id])
         onCountChanged()
       },
+      onRemoveFailed: reload,
       onKeyChanged: onCountChanged,
     },
     onMakeKey: smart ? onSetCover : undefined,
     remove: remover && {
       label: remover.label,
+      // 先在本地拿掉,再请求;失败就重新取一遍(提示由菜单那边给)
       run: async (item) => {
-        await remover.run([item.id])
         remove([item.id])
-        onCountChanged()
+        try {
+          await remover.run([item.id])
+          onCountChanged()
+        } catch (e) {
+          reload()
+          throw e
+        }
       },
     },
     onShowInLibrary: smart?.collection === 'archive' ? undefined : onShowInLibrary, // 已归档的照片不在 All Photos 里
@@ -226,13 +242,15 @@ export default function AlbumDetail({
   const removeSelected = async () => {
     setConfirming(false)
     const ids = [...selected]
+    // 先在本地拿掉,再请求;失败就提示并重新取一遍
+    remove(ids)
+    stopSelecting()
     try {
       await (remover ? remover.run(ids) : api.albumRemove(album.id, ids))
-      remove(ids)
-      stopSelecting()
       onCountChanged()
     } catch (e) {
       flash(errText(e))
+      reload()
     }
   }
 
@@ -258,25 +276,24 @@ export default function AlbumDetail({
   const askBulk = (kind: 'favorite' | 'archived', value: boolean) => (kind === 'archived' && value ? setArchiving(true) : void bulk(kind, value))
   const bulk = async (kind: 'favorite' | 'archived', value: boolean) => {
     const ids = selectedItems.map((i) => i.id)
+    // 先在本地改好(该离开当前列表的拿掉),再分批请求;失败就提示并重新取一遍
+    const gone: string[] = []
+    for (const it of selectedItems) {
+      const changes = flagChanges(kind, value)
+      patch(it.id, changes)
+      if (!keepInList({ ...it, ...changes })) gone.push(it.id)
+    }
+    if (gone.length) {
+      remove(gone)
+      setSelected((prev) => new Set([...prev].filter((id) => !gone.includes(id))))
+    }
+    broadcastItems(selectedItems, flagChanges(kind, value))
     try {
-      for (let i = 0; i < ids.length; i += 100) {
-        const part = ids.slice(i, i + 100)
-        if (kind === 'favorite') await api.favorite(part, value)
-        else await api.archive(part, value)
-      }
-      const gone: string[] = []
-      for (const it of selectedItems) {
-        const changes = flagChanges(kind, value)
-        patch(it.id, changes)
-        if (!keepInList({ ...it, ...changes })) gone.push(it.id)
-      }
-      if (gone.length) {
-        remove(gone)
-        setSelected((prev) => new Set([...prev].filter((id) => !gone.includes(id))))
-        onCountChanged()
-      }
+      await (kind === 'favorite' ? api.favorite(ids, value) : api.archive(ids, value)) // 超过 100 个 api 里自动分批
+      if (gone.length) onCountChanged()
     } catch (e) {
       flash(errText(e))
+      reload()
     }
   }
 
@@ -571,7 +588,7 @@ export default function AlbumDetail({
       )}
       {addingSel && (
         <div className="fixed inset-0 z-[65]">
-          <AddToAlbumSheet photos={selectedItems} onDone={onCountChanged} onClose={() => setAddingSel(false)} />
+          <AddToAlbumSheet photos={selectedItems} onDone={onCountChanged} onError={flash} onClose={() => setAddingSel(false)} />
         </div>
       )}
       <ConfirmSheet

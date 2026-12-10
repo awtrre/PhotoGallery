@@ -1,7 +1,7 @@
 import { Glass } from 'konsta/react'
 import type { UploadTask } from '../hooks/useUploader'
 import { softShadow } from './glassStyle'
-import { ProgressRing } from './icons'
+import { ProgressRing, StatusMark } from './icons'
 import { TOP_X } from './common/KeyboardSafe'
 
 const isActive = (t: UploadTask) => t.status === 'queued' || t.status === 'converting' || t.status === 'uploading'
@@ -61,16 +61,8 @@ export function UploadButton({ tasks, pending, onFiles, onPanel, onApply }: { ta
   return (
     <Glass component="button" highlight={false} className={BUTTON} aria-label={label} onClick={mode === 'done' ? onApply : onPanel}>
       {mode === 'active' && <ProgressRing progress={p} />}
-      {mode === 'failed' && (
-        <Svg width={2.6}>
-          <path d="M6 6l12 12M18 6 6 18" />
-        </Svg>
-      )}
-      {mode === 'done' && (
-        <Svg width={2.6}>
-          <path d="m5 12.5 4.5 4.5L19 7.5" />
-        </Svg>
-      )}
+      {mode === 'failed' && <StatusMark kind="failed" />}
+      {mode === 'done' && <StatusMark kind="done" />}
     </Glass>
   )
 }

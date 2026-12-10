@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { spendWheelBack, wheelBackSpent } from './wheelBack'
 import { useLatest } from '../../hooks/useLatest'
+import { fromHomeBar } from './edgeBack'
 
 const EASE = 'cubic-bezier(0.2, 0.9, 0.25, 1)'
 
@@ -65,7 +66,7 @@ export function useSheetDrag(onClose: () => void, { disabled = () => false }: { 
         if (g.mode === 'none') g.mode = 'skip'
         return
       }
-      if (leaving.current || disabledRef.current() || (e.pointerType === 'mouse' && e.button !== 0)) return
+      if (leaving.current || disabledRef.current() || (e.pointerType === 'mouse' && e.button !== 0) || fromHomeBar(e)) return // Home 指示条上的上滑归系统
       // 输入框、滚动条、自己处理拖动的(列表里拖动排序的三条杠,标了 data-no-sheet-drag)不当成往下拉关闭
       if ((e.target as HTMLElement).closest('input, textarea, [role=scrollbar], [data-no-sheet-drag]')) return
       const sc = scrollerOf(e.target, el)

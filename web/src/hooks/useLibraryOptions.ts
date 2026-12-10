@@ -51,17 +51,18 @@ function readSquare(key: string): boolean | undefined {
  * saveKey:只有主页瀑布流传,排序和 View Options(方形网格、是否显示截图)存进 localStorage,刷新网页也还在;Filter 不记,每次打开都是全部。
  * 不传(搜索、相册集、Pinned、选照片)= 什么都不记,每次进来都是默认值。
  * sort:Collections 里的相册和智能集合只记排序,各记各的(key 见 SORTS_KEY);Filter 和 View Options 照样不记(相册里截图每次都显示)。
- *   allowAdded = 这里有 Sort by Added;记着 added 但这里没有这一项时回到 New
+ *   allowAdded = 这里有 Sort by Added;记着 added 但这里没有这一项时回到 New。fallback = 没选过时的排序(默认 New;回忆是 Old)
  * squareKey:方形 / 原比例网格存在哪个键下,和栏数一样按页面分(所有相册集共用一份、地图一份、搜索一份……)
  */
-export function useLibraryOptions(saveKey?: string, sort?: { key: string; allowAdded: boolean }, squareKey?: string) {
+export function useLibraryOptions(saveKey?: string, sort?: { key: string; allowAdded: boolean; fallback?: 'new' | 'old' }, squareKey?: string) {
   const sortKey = sort?.key
+  const fallback = sort?.fallback ?? 'new'
   const [opts, setOpts] = useState<LibraryOptions>(() => {
     const m = saveKey ? readSaved(saveKey) : {}
     const kept = sort ? readSorts()[sort.key] : undefined
-    const mine = kept === 'old' || (kept === 'added' && sort?.allowAdded) ? kept : undefined
+    const mine = kept === 'old' || kept === 'new' || (kept === 'added' && sort?.allowAdded) ? kept : undefined
     const sq = squareKey ? readSquare(squareKey) : undefined
-    return { sort: mine ?? m.sort ?? 'new', collection: null, types: [], notInAlbum: false, showScreenshots: m.showScreenshots ?? true, square: sq ?? m.square ?? true }
+    return { sort: mine ?? m.sort ?? fallback, collection: null, types: [], notInAlbum: false, showScreenshots: m.showScreenshots ?? true, square: sq ?? m.square ?? true }
   })
   useEffect(() => {
     if (!squareKey) return
@@ -75,13 +76,13 @@ export function useLibraryOptions(saveKey?: string, sort?: { key: string; allowA
     if (!sortKey) return
     try {
       const all = readSorts()
-      if (opts.sort === 'new') delete all[sortKey] // 默认的不存
+      if (opts.sort === fallback) delete all[sortKey] // 默认的不存
       else all[sortKey] = opts.sort
       localStorage.setItem(SORTS_KEY, JSON.stringify(all))
     } catch {
       // 存不了(隐私模式等)就只在这次有效
     }
-  }, [sortKey, opts.sort])
+  }, [sortKey, opts.sort, fallback])
   const patchOpts = useCallback((p: Partial<LibraryOptions>) => setOpts((prev) => ({ ...prev, ...p })), [])
   useEffect(() => {
     if (!saveKey) return

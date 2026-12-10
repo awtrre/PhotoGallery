@@ -40,3 +40,15 @@ export function blockEdgeBack(el: HTMLElement | Document): () => void {
     el.removeEventListener('touchend', onEnd, true)
   }
 }
+
+const HOME_BAR = 34 // 添加到主屏的 Web App:屏幕最下面这一条是系统的上滑回主屏 / 切换 App
+
+/**
+ * 从屏幕最下面那条(Home 指示条)按下的手指:交给系统的上滑退出,页面自己的拖动(查看器上滑看详情、下拉关闭)不接。
+ * 网页拦不住系统手势,两个会一起动;大部分时候在那里上滑是想退出。只在添加到主屏的 Web App 里(Safari 里底下是浏览器的工具栏,没有这个冲突)
+ */
+export function fromHomeBar(e: PointerEvent) {
+  if (e.pointerType !== 'touch' || !STANDALONE) return false
+  return e.clientY > Math.max(window.innerHeight, document.documentElement.clientHeight) - HOME_BAR
+}
+const STANDALONE = typeof window !== 'undefined' && (window.matchMedia?.('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true)

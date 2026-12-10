@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Bucket, Item, TimelineSource } from '../api/types'
 import { useLatest } from './useLatest'
+import { onAlbumAdd, onItemsChanged } from '../lib/itemEvents'
 
 /**
  * 时间线(按位置加载)。
@@ -103,7 +104,12 @@ async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], 
   return { index: next < 0 ? total - 1 : starts[next], scrY, col }
 }
 
-export function useTimeline(src: TimelineSource | null, { snapshot }: { snapshot?: () => Snap | null } = {}) {
+/** 别处改了照片时这条时间线怎么跟着变(见 lib/itemEvents):
+ *  keep = 改完还该不该留在这里(不该就拿掉);accept = 不在这里的照片改完后该不该加进来(Library 取消归档、Favorites 里收藏);
+ *  albumId = 这是哪个相册(加进这个相册的照片插进来) */
+export type Follow = { keep?: (i: Item) => boolean; accept?: (i: Item) => boolean; albumId?: string }
+
+export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { snapshot?: () => Snap | null; follow?: Follow } = {}) {
   const key = keyOf(src)
   const [st, setSt] = useState<State>(EMPTY_STATE)
   const stRef = useRef(st)
@@ -330,6 +336,80 @@ export function useTimeline(src: TimelineSource | null, { snapshot }: { snapshot
     schedule()
   }, [schedule])
 
+  /** 插进几张照片(加进相册、取消归档……):按这条时间线的排序放进对应的月份;还没加载的地方先放个大概的位置,之后重新取时按后端的 */
+  const insert = useCallback((add: Item[]) => {
+    if (!add.length) return
+    const cur = srcRef.current
+    const order = cur?.query.order ?? 'desc'
+    setSt((p) => {
+      if (!cur || p.key !== keyOf(cur)) return p
+      const have = new Set(p.items.map((x) => x?.id))
+      let buckets = p.buckets.slice()
+      const items = p.items.slice()
+      let changed = false
+      for (const it of add) {
+        if (have.has(it.id)) continue
+        have.add(it.id)
+        changed = true
+        const month = order === 'added' ? ADDED : monthOf(it.takenAt)
+        let k = buckets.findIndex((b) => b.month === month)
+        if (k < 0) {
+          // 这个月原来没有照片:按排序方向插一个新月份
+          k = buckets.findIndex((b) => (order === 'asc' ? b.month > month : b.month < month))
+          if (k < 0) k = buckets.length
+          buckets.splice(k, 0, { month, count: 0 })
+        }
+        const starts = startsOf(buckets)
+        let pos = starts[k] // 按加入先后排:新加的排最前
+        if (order !== 'added') {
+          pos = starts[k + 1]
+          for (let i = starts[k]; i < starts[k + 1]; i++) {
+            const x = items[i]
+            if (x && (order === 'asc' ? x.takenAt > it.takenAt : x.takenAt < it.takenAt)) {
+              pos = i
+              break
+            }
+          }
+        }
+        items.splice(pos, 0, it)
+        buckets = buckets.map((b, j) => (j === k ? { ...b, count: b.count + 1 } : b))
+      }
+      if (!changed) return p
+      return { ...p, buckets, starts: startsOf(buckets), items }
+    })
+    gen.current++
+    for (const r of inflight.current.values()) r.ctl.abort()
+    inflight.current.clear()
+    schedule()
+  }, [schedule])
+
+  // 别处改了照片:这里的跟着改;改完不该留着的过一会儿再拿掉(这条列表自己的查看器先播完缩小消失的动画)
+  const followRef = useLatest(follow)
+  useEffect(() => {
+    const offItems = onItemsChanged(({ items: list, changes }) => {
+      const f = followRef.current
+      const present = new Set(stRef.current.items.map((x) => x?.id))
+      for (const it of list) if (present.has(it.id)) patch(it.id, changes)
+      const next = list.map((it) => ({ ...it, ...changes }))
+      if (f?.accept) insert(next.filter((it) => !present.has(it.id) && f.accept!(it)))
+      if (f?.keep) {
+        const out = next.filter((it) => present.has(it.id) && !f.keep!(it)).map((it) => it.id)
+        if (out.length)
+          window.setTimeout(() => {
+            const k = followRef.current?.keep
+            remove(out.filter((id) => { const x = stRef.current.items.find((y) => y?.id === id); return x && k && !k(x) }))
+          }, 1200)
+      }
+    })
+    const offAdd = onAlbumAdd(({ albumId, items: list }) => {
+      if (followRef.current?.albumId === albumId) insert(list)
+    })
+    return () => {
+      offItems()
+      offAdd()
+    }
+  }, [patch, insert, remove, followRef])
+
   /** 重新取一遍(上传完成后、出错后重试):屏幕上的照片留在原位 */
   const reload = useCallback(() => setReloadTick((n) => n + 1), [])
   const retry = useCallback(() => {
@@ -369,6 +449,7 @@ export function useTimeline(src: TimelineSource | null, { snapshot }: { snapshot
     release,
     patch,
     remove,
+    insert,
     reload,
     retry,
     focus,

@@ -20,6 +20,10 @@ const saveAlbums = (sort: AlbumSort, list: AlbumSummary[]) => {
   writeJSON(`albums.cache.${sort}`, list)
 }
 
+const PATCH_EVENT = 'pg:album-patch'
+/** 别的页面(相册里长按 Make Key Photo 等)改了某个相册:所有相册列表先在本地跟着改 */
+export const patchAlbumEverywhere = (id: string, changes: Partial<AlbumSummary>) => window.dispatchEvent(new CustomEvent(PATCH_EVENT, { detail: { id, changes } }))
+
 /** 相册集列表。active 变成 true(切到 Collections)或排序方式变了,都会在后台重新拉一次;有缓存时 loaded 一开始就是 true */
 export function useAlbums(active: boolean, sort: AlbumSort) {
   const [albums, setAlbums] = useState<AlbumSummary[]>(() => readAlbums(sort) ?? [])
@@ -71,7 +75,25 @@ export function useAlbums(active: boolean, sort: AlbumSort) {
       }),
     [sort],
   )
-  return { albums, loaded, error, reload, remove }
+  /** 只改本地这一项(改名、换封面后先显示,不等后端) */
+  const patch = useCallback(
+    (id: string, changes: Partial<AlbumSummary>) =>
+      setAlbums((prev) => {
+        const next = prev.map((a) => (a.id === id ? { ...a, ...changes } : a))
+        saveAlbums(sort, next)
+        return next
+      }),
+    [sort],
+  )
+  useEffect(() => {
+    const on = (e: Event) => {
+      const { id, changes } = (e as CustomEvent<{ id: string; changes: Partial<AlbumSummary> }>).detail
+      patch(id, changes)
+    }
+    window.addEventListener(PATCH_EVENT, on)
+    return () => window.removeEventListener(PATCH_EVENT, on)
+  }, [patch])
+  return { albums, loaded, error, reload, remove, patch }
 }
 
 /** 把菜单里的排序 / 筛选 / 显示选项换成相册接口的参数。

@@ -1686,7 +1686,7 @@ app.post('/api/featured/remove', async (c) => {
 
 /** Trips(第 9 节,算法见 trips.ts):用全库(没归档的)照片重算一遍。自动检出的整批替换;你确认、改名或否掉过的(src = user)不动,
  *  和它们日期重叠的自动结果丢掉。读一遍全库的日期、坐标、大类、时区、票据标签,写几十行 */
-type UserTrip = { id: string; start_day: number; end_day: number; title: string | null; named: number; excluded: string }
+type UserTrip = { id: string; start_day: number; end_day: number; title: string | null; named: number; excluded: string; cover_id: string | null; cover_user: number }
 type TripDayRow = { day: number; photos: number; shots: number; scenery: number; abroad: number; ticket: number; last_city: string | null; cover_id: string | null; cover_score: number | null; places: string }
 
 const TRIP_PHOTO_SQL = `SELECT a.id, a.taken_at AS t, a.time_src AS ts, a.tz_min AS tz, a.category AS cat, a.location AS loc, a.geo_lat AS lat, a.geo_lon AS lon,
@@ -1769,7 +1769,7 @@ async function runTrips(env: Bindings, full = false) {
   const hi = changed[changed.length - 1] + 400
   const [dayRows, user, autos] = await Promise.all([
     db.prepare('SELECT day, photos, shots, scenery, abroad, ticket, last_city, cover_id, cover_score, places FROM trip_days WHERE day BETWEEN ?1 AND ?2 AND photos > 0').bind(lo, hi).all<TripDayRow>(),
-    db.prepare(`SELECT id, start_day, end_day, title, named, excluded FROM trips WHERE src = 'user'`).all<UserTrip>(),
+    db.prepare(`SELECT id, start_day, end_day, title, named, excluded, cover_id, cover_user FROM trips WHERE src = 'user'`).all<UserTrip>(),
     db.prepare(`SELECT id, start_day, end_day FROM trips WHERE src = 'auto' AND end_day >= ?1 AND start_day <= ?2`).bind(lo, hi).all<{ id: string; start_day: number; end_day: number }>(),
   ])
   const days: DaySummary[] = dayRows.results.map((r) => ({
@@ -1809,10 +1809,12 @@ async function runTrips(env: Bindings, full = false) {
     u.used = true
     const out = new Set<string>(JSON.parse(u.excluded || '[]'))
     const st = out.size ? await tripStats(db, t.start, t.end, out) : { count: t.count, cover: t.cover }
+    // 自己选的封面:没被移出就一直用它
+    const mine = u.cover_user && u.cover_id && !out.has(u.cover_id) ? u.cover_id : null
     updates.push(
       db
-        .prepare(`UPDATE trips SET start_day = ?2, end_day = ?3, title = ?4, places = ?5, photo_count = ?6, cover_id = ?7, ongoing = ?8, updated_at = ?9 WHERE id = ?1`)
-        .bind(u.id, t.start, t.end, u.named ? u.title : (t.title ?? u.title), JSON.stringify(t.places), st.count, st.cover, t.ongoing ? 1 : 0, now),
+        .prepare(`UPDATE trips SET start_day = ?2, end_day = ?3, title = ?4, places = ?5, photo_count = ?6, cover_id = ?7, cover_user = ?10, ongoing = ?8, updated_at = ?9 WHERE id = ?1`)
+        .bind(u.id, t.start, t.end, u.named ? u.title : (t.title ?? u.title), JSON.stringify(t.places), st.count, mine ?? st.cover, t.ongoing ? 1 : 0, now, mine ? 1 : 0),
     )
   }
   const gone = autos.results.filter((a) => touched(a.start_day, a.end_day) || fresh.some((t) => t.start <= a.end_day && t.end >= a.start_day)).map((a) => a.id)
@@ -2501,7 +2503,7 @@ app.post('/api/admin/trips', async (c) => {
   }
 })
 
-/** 确认 / 否掉(删除)/ 起名 / 移出照片。body: { id, status?: 'trip' | 'hidden', title?, exclude?: 照片 id[] }。
+/** 确认 / 否掉(删除)/ 起名 / 移出照片 / 换封面。body: { id, status?: 'trip' | 'hidden', title?, exclude?: 照片 id[], cover?: 照片 id }。
  *  改过的标成 src = user:以后重算只更新日期、地点、数量、封面,状态、移出的照片、起的名字保留。移出照片后重新数数量、挑封面 */
 app.post('/api/trips/update', async (c) => {
   const body = await readJson(c)
@@ -2509,10 +2511,14 @@ app.post('/api/trips/update', async (c) => {
   const status = body?.status === 'trip' || body?.status === 'hidden' ? body.status : null
   const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 60) : null
   const exclude = Array.isArray(body?.exclude) && body.exclude.length <= 5000 && body.exclude.every((x: unknown) => typeof x === 'string' && x) ? (body.exclude as string[]) : null
-  if (!id || (!status && !title && !exclude?.length)) return c.json({ success: false, error: '参数不合法' }, 400)
+  const pick = typeof body?.cover === 'string' && body.cover ? (body.cover as string) : null
+  if (!id || (!status && !title && !exclude?.length && !pick)) return c.json({ success: false, error: '参数不合法' }, 400)
   try {
     const db = c.env.photogallery_d1
-    const trip = await db.prepare(`SELECT start_day, end_day, excluded FROM trips WHERE id = ?1`).bind(id).first<{ start_day: number; end_day: number; excluded: string }>()
+    const trip = await db
+      .prepare(`SELECT start_day, end_day, excluded, cover_id, cover_user FROM trips WHERE id = ?1`)
+      .bind(id)
+      .first<{ start_day: number; end_day: number; excluded: string; cover_id: string | null; cover_user: number }>()
     if (!trip) return c.json({ success: false, error: '没有这次旅行' }, 404)
     let excluded: string | null = null
     let count: number | null = null
@@ -2524,10 +2530,14 @@ app.post('/api/trips/update', async (c) => {
       count = st.count
       cover = st.cover
     }
+    // 封面:这次选的 > 原来自己选的(没被移出) > 重新挑的
+    const own = pick && !(excluded && JSON.parse(excluded).includes(pick)) ? pick : trip.cover_user && trip.cover_id && !(excluded && JSON.parse(excluded).includes(trip.cover_id)) ? trip.cover_id : null
+    const changeCover = !!excluded || !!pick
     const r = await db
       .prepare(`UPDATE trips SET status = COALESCE(?2, status), title = COALESCE(?3, title), named = CASE WHEN ?3 IS NULL THEN named ELSE 1 END,
-          excluded = COALESCE(?4, excluded), photo_count = COALESCE(?5, photo_count), cover_id = CASE WHEN ?4 IS NULL THEN cover_id ELSE ?6 END, src = 'user', updated_at = ?7 WHERE id = ?1`)
-      .bind(id, status, title || null, excluded, count, cover, Date.now())
+          excluded = COALESCE(?4, excluded), photo_count = COALESCE(?5, photo_count), cover_id = CASE WHEN ?8 = 0 THEN cover_id ELSE COALESCE(?9, ?6, cover_id) END,
+          cover_user = CASE WHEN ?8 = 0 THEN cover_user WHEN ?9 IS NULL THEN 0 ELSE 1 END, src = 'user', updated_at = ?7 WHERE id = ?1`)
+      .bind(id, status, title || null, excluded, count, cover, Date.now(), changeCover ? 1 : 0, own)
       .run()
     return c.json({ success: true, updated: r.meta.changes ?? 0 })
   } catch (error) {
@@ -3505,6 +3515,34 @@ async function readPins(db: D1Database) {
   }
   return pins
 }
+
+// Collections 页的排版(换设备也一样):app_state('collections_layout') = { order?: 栏的 ID 列表, size?: 封面大小 };没存过的项不返回,前端用默认
+type CollectionsLayout = { order?: string[]; size?: string }
+app.get('/api/collections/layout', async (c) => {
+  try {
+    return c.json({ success: true, layout: (await readState<CollectionsLayout>(c.env.photogallery_d1, 'collections_layout')) ?? {} })
+  } catch (error) {
+    return c.json({ success: false, error: String(error) }, 500)
+  }
+})
+
+// body 里只带要改的项,和存着的合并
+app.put('/api/collections/layout', async (c) => {
+  const body = await readJson(c)
+  const order = body?.order
+  const size = body?.size
+  if (order !== undefined && (!Array.isArray(order) || order.length > 30 || !order.every((x) => typeof x === 'string' && x.length <= 40) || new Set(order).size !== order.length))
+    return c.json({ success: false, error: 'order 不合法' }, 400)
+  if (size !== undefined && (typeof size !== 'string' || size.length > 20)) return c.json({ success: false, error: 'size 不合法' }, 400)
+  const db = c.env.photogallery_d1
+  try {
+    const cur = (await readState<CollectionsLayout>(db, 'collections_layout')) ?? {}
+    await writeState(db, 'collections_layout', { ...cur, ...(order !== undefined && { order }), ...(size !== undefined && { size }) }).run()
+    return c.json({ success: true })
+  } catch (error) {
+    return c.json({ success: false, error: String(error) }, 500)
+  }
+})
 
 app.get('/api/pins', async (c) => {
   try {
