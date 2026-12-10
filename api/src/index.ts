@@ -16,7 +16,6 @@ import {
 import { detectTrips, EXCLUDED, isTicket, summarizeDays, type DaySummary, type DetectedTrip, type DayPlace, type TripPhoto } from './trips'
 import { 
   CONFIG,
-  ALL_CATEGORIES,
   CATEGORY_DEFS,
   DOC_CATEGORY,
   DOC_KIND_DEFS,
@@ -55,7 +54,6 @@ import {
   buildPhotoMeta,
   buildVideoMeta,
   type PhotoMeta,
-  normalizeTag,
   normalizeLocation,
   parseLocation,
   areaCandidates,
@@ -378,17 +376,15 @@ async function loadScorers(db: D1Database) {
   })
 }
 
-// 进度:全部照片(含已归档、视频封面)里,当前模型分析过的有多少。
-// 读量:全部张数取 month_counts 计数表(几百行),已分析的读 analysis_counts 的一行(触发器维护,0035),不再数整个 asset_analysis。
+// 进度:当前模型分析过多少张(analysis_counts 一行,触发器维护,0035)。总数浏览器用本地照片库的张数,这里不用数全库。
 // 浏览器只在打开 App、打开面板、待分析取完时调一次,平时自己扣减
 app.get('/api/analysis/status', async (c) => {
   try {
     const row = await c.env.photogallery_d1
-      .prepare('SELECT (SELECT COALESCE(SUM(n), 0) FROM month_counts) AS total, (SELECT COALESCE(SUM(n), 0) FROM analysis_counts WHERE clip_model = ?1 AND face_model = ?2) AS done')
+      .prepare('SELECT COALESCE(SUM(n), 0) AS done FROM analysis_counts WHERE clip_model = ?1 AND face_model = ?2')
       .bind(CONFIG.ANALYSIS_CLIP_MODEL, CONFIG.ANALYSIS_FACE_MODEL)
-      .first<{ total: number; done: number }>()
-    const total = row?.total ?? 0
-    return c.json({ success: true, total, pending: Math.max(0, total - (row?.done ?? 0)), clipModel: CONFIG.ANALYSIS_CLIP_MODEL, faceModel: CONFIG.ANALYSIS_FACE_MODEL })
+      .first<{ done: number }>()
+    return c.json({ success: true, done: row?.done ?? 0, clipModel: CONFIG.ANALYSIS_CLIP_MODEL, faceModel: CONFIG.ANALYSIS_FACE_MODEL })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
@@ -2571,59 +2567,6 @@ app.post('/api/assets/archive', (c) => setFlag(c, 'archived'))
 // 标签
 // ---------------------------------------------------------------------------
 
-
-// 全部大类(含"截图""录屏")和各自的照片数,按固定顺序;pending 是有空缺、在等 AI 处理的照片数(没有大类,或一个标签都没有)。默认不统计已归档的照片,archived=1 才统计
-app.get('/api/categories', async (c) => {
-  try {
-    const db = c.env.photogallery_d1
-    const archived = c.req.query('archived') === '1' ? '' : 'AND archived = 0'
-    const [cats, todo] = await db.batch([
-      // 各大类张数由触发器维护(category_counts,0054):只读几十行,不用扫全库
-      db.prepare(`SELECT category AS name, SUM(n) AS count FROM category_counts WHERE true ${archived} GROUP BY category`),
-      // 待打标签的 = tag 任务(触发器维护,和 NEEDS_TAG 同一口径):只读待办的几行,不用扫全库
-      db.prepare(`SELECT COUNT(*) AS n FROM tasks t CROSS JOIN assets a ON a.id = t.target WHERE t.type = 'tag' ${archived.replace('archived', 'a.archived')}`),
-    ])
-    const count = new Map((cats.results as { name: string; count: number }[]).map((r) => [r.name, r.count]))
-    c.header('Cache-Control', 'private, max-age=60')
-    return c.json({
-      success: true,
-      categories: ALL_CATEGORIES.map((name) => ({ name, count: count.get(name) ?? 0 })),
-      pending: (todo.results[0] as { n: number }).n,
-    })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
-// 整体替换一张照片的标签(手动编辑)。body: { id, tags, category? }。tags 可以为空数组(清空标签):库里记一条空字符串标签占位,AI 不会再补;
-// category 可选:不传则不改大类(还没有大类的,留空由 AI 补);传 null 或空字符串表示清掉大类,记为"其他"占位。
-app.put('/api/assets/tags', async (c) => {
-  const body = await readJson(c)
-  const id = body?.id
-  if (typeof id !== 'string' || !id || !Array.isArray(body?.tags)) return c.json({ success: false, error: '需要 id 和 tags 数组' }, 400)
-  // category:不传 = 不改;传 null 或空 = 清掉大类,记为"其他"占位(AI 不会再补);否则必须是大类之一
-  const category: string | null = 'category' in body ? body.category || '其他' : null
-  if (category !== null && !ALL_CATEGORIES.includes(category)) return c.json({ success: false, error: `category 只能是:${ALL_CATEGORIES.join('、')}` }, 400)
-  const tags = [...new Set(body.tags.map(normalizeTag))]
-  if (tags.includes(null)) return c.json({ success: false, error: `标签需要 1 到 ${CONFIG.TAG_MAX_LENGTH} 个字` }, 400)
-  if (tags.length > CONFIG.TAG_MAX_PER_ASSET) return c.json({ success: false, error: `一张照片最多 ${CONFIG.TAG_MAX_PER_ASSET} 个标签` }, 400)
-  const names = tags as string[]
-  const db = c.env.photogallery_d1
-  try {
-    if (!(await db.prepare('SELECT 1 FROM assets WHERE id = ?1').bind(id).first())) return c.json({ success: false, error: '资产不存在' }, 404)
-    await db.batch([
-      db.prepare('DELETE FROM asset_tags WHERE asset_id = ?1').bind(id),
-      ...names.map((n) => db.prepare('INSERT INTO asset_tags (asset_id, tag) VALUES (?1, ?2)').bind(id, n)),
-      // 清空标签:记一条空字符串标签占位,AI 不会再补
-      db.prepare("INSERT INTO asset_tags (asset_id, tag) SELECT ?1, '' WHERE ?2 = 0").bind(id, names.length),
-      // 传了 category 就用它;没传则不改
-      db.prepare('UPDATE assets SET category = COALESCE(?2, category) WHERE id = ?1').bind(id, category),
-    ])
-    return c.json({ success: true, tags: names })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 // 手动给还没打标签的照片投递打标签任务。参数 limit=最多投递几张
 app.post('/api/admin/retag', async (c) => {

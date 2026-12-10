@@ -3,7 +3,7 @@ import { api } from '../api/client'
 import type { Bucket, Item, TimelineSource } from '../api/types'
 import { useLatest } from './useLatest'
 import { onAlbumAdd, onItemsChanged, onViewed } from '../lib/itemEvents'
-import { localTimelineNow } from '../lib/photoStore'
+import { timelineHead, warmTimeline } from '../lib/photoStore'
 
 /**
  * 时间线(按位置加载)。
@@ -110,12 +110,25 @@ async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], 
  *  albumId = 这是哪个相册(加进这个相册的照片插进来) */
 export type Follow = { keep?: (i: Item) => boolean; accept?: (i: Item) => boolean; albumId?: string }
 
-/** 本地库已经能用时,直接排好整条时间线(第一次渲染就有全部照片,不用再分块取) */
+/** 从头开始的一个状态:每月张数 + 开头一段(其余的由 pump 按需取) */
+function headState(key: string, buckets: Bucket[], head: Item[]): State {
+  const starts = startsOf(buckets)
+  const items: (Item | undefined)[] = new Array(starts[starts.length - 1])
+  for (let i = 0; i < head.length && i < items.length; i++) items[i] = head[i]
+  return { key, buckets, starts, items, place: { seq: 1, index: 0, scrY: 0, col: 0, top: true, snap: null }, error: null }
+}
+
+/** 这个列表打开过(本地库记着它的开头一段):第一次渲染就把开头排好 */
 function stateNow(src: TimelineSource | null, key: string): State | null {
-  const t = src ? localTimelineNow(src) : null
-  if (!t) return null
-  const { buckets } = t.buckets()
-  return { key, buckets, starts: startsOf(buckets), items: t.all(), place: { seq: 1, index: 0, scrY: 0, col: 0, top: true, snap: null }, error: null }
+  const h = src ? timelineHead(src) : null
+  return h ? headState(key, h.buckets, h.items) : null
+}
+
+/** 重新从头取(Recently Viewed 重排) */
+async function freshState(src: TimelineSource, key: string): Promise<State> {
+  const { buckets } = await api.buckets(src)
+  const head = buckets.length ? (await api.slice(src, buckets[0].month, 0, 2 * BLOCK)).items : []
+  return headState(key, buckets, head)
 }
 
 export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { snapshot?: () => Snap | null; follow?: Follow } = {}) {
@@ -243,6 +256,7 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
   const prevKey = useRef('')
   useEffect(() => {
     if (!src) return
+    warmTimeline(src) // 下次打开时第一次渲染就有开头一段
     // 第一次渲染时已经排好了:不再取一遍(再取会在打开动画中途重新渲染一次)
     if (!prevKey.current && stRef.current.key === key && key) {
       prevKey.current = key
@@ -437,11 +451,17 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
   const resort = useCallback(() => {
     recentDirty.current = false
     const k = stRef.current.key
-    const next = k ? stateNow(srcRef.current, k) : null
-    if (!next) return
-    gen.current++
-    setSt((p) => (p.key === k ? { ...next, place: { ...next.place!, seq: (p.place?.seq ?? 0) + 1 } } : p))
-  }, [])
+    const cur = srcRef.current
+    if (!k || !cur) return
+    const my = ++gen.current
+    void freshState(cur, k)
+      .then((next) => {
+        if (my !== gen.current) return
+        setSt((p) => (p.key === k ? { ...next, place: { ...next.place!, seq: (p.place?.seq ?? 0) + 1 } } : p))
+        schedule()
+      })
+      .catch(() => {})
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const resortRef = useLatest(resort)
   useEffect(
     () =>

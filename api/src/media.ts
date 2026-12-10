@@ -59,8 +59,6 @@ export const CONFIG = {
   AUTO_TAG_ON_INGEST: true, // true: 入库后立刻打标签;false: 只由每日定时任务按上限打(控制 AI 用量)
   AI_DAILY_LIMIT: 500, // 每天最多给多少张照片打标签
   AI_MAX_TAGS: 3, // AI 给每张照片最多打几个具体标签
-  TAG_MAX_LENGTH: 20, // 单个标签最长字数
-  TAG_MAX_PER_ASSET: 20, // 每张照片最多几个标签
 
   // 地点
   AUTO_GEO_ON_INGEST: true, // true: 入库后立刻解析地点;false: 只由每日定时任务按上限解析
@@ -102,8 +100,6 @@ export const SCREENSHOT_CATEGORY = '截图'
 /** 屏幕录制的大类名。由规则(视频 udta 里的 auth = ReplayKitRecording)写入,不在 AI 的候选里;标签照常由 AI 补 */
 export const SCREEN_RECORDING_CATEGORY = '录屏'
 const SCREEN_RECORDING_AUTH = 'ReplayKitRecording'
-/** assets.category 所有可能的值:AI 可选的大类 + 截图 + 录屏 */
-export const ALL_CATEGORIES: string[] = [...CATEGORIES, SCREENSHOT_CATEGORY, SCREEN_RECORDING_CATEGORY]
 
 /** "文档"大类名,大类为它的照片会在第二轮 AI 里进一步判定文档子类 */
 export const DOC_CATEGORY = '文档'
@@ -817,16 +813,6 @@ export function assetUrls(row: { id: string; key_original: string; key_video: st
   }
 }
 
-// ---------------------------------------------------------------------------
-// 标签
-// ---------------------------------------------------------------------------
-
-/** 整理用户输入的标签:去首尾空格、合并连续空白;空或超长返回 null */
-export function normalizeTag(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const t = raw.trim().replace(/\s+/g, ' ')
-  return t.length >= 1 && t.length <= CONFIG.TAG_MAX_LENGTH ? t : null
-}
 
 /** 从 Workers AI 的返回里取出文本。不同模型的返回格式不同:OpenAI 风格在 choices[0].message.content,老模型在 response */
 export function extractAiText(result: any): string | null {

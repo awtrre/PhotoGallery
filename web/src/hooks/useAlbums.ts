@@ -3,7 +3,7 @@ import { api } from '../api/client'
 import type { AlbumPhotoQuery, AlbumSort, AlbumSummary, Item, PhotoQuery } from '../api/types'
 import type { LibraryOptions } from '../components/FilterMenu'
 import { readJSON, writeJSON } from '../lib/cache'
-import { albumLocal, localTimeline, useStoreVersion, whenStoreReady } from '../lib/photoStore'
+import { albumLocal, timeline, useStoreVersion, whenStoreReady } from '../lib/photoStore'
 
 // ---------------------------------------------------------------------------
 // 相册集列表(含封面):先显示本地缓存(内存 + localStorage),再在后台静默更新,所以进页面封面立刻就在,不出现 Loading。
@@ -114,7 +114,7 @@ export function albumQuery(o: LibraryOptions, q = ''): AlbumPhotoQuery {
 }
 
 /** 当前条件下相册里的全部照片(Select All、选封面用;在本地照片库里取) */
-export const fetchAlbumItems = async (albumId: string, query: AlbumPhotoQuery): Promise<Item[]> => (await localTimeline({ kind: 'album', albumId, query })).all()
+export const fetchAlbumItems = async (albumId: string, query: AlbumPhotoQuery): Promise<Item[]> => timeline.all({ kind: 'album', albumId, query })
 
 /** 同上,条件是整个照片库里的(Pinned 里的智能集合、旅行用) */
-export const fetchPhotoItems = async (query: PhotoQuery): Promise<Item[]> => (await localTimeline({ kind: 'photos', query })).all()
+export const fetchPhotoItems = async (query: PhotoQuery): Promise<Item[]> => timeline.all({ kind: 'photos', query })

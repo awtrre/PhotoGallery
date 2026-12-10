@@ -1,6 +1,6 @@
 import { notifyAuthRequired } from './auth'
 import { enqueue, outboxIdle, setOutboxSender, writeSeq, wroteRecently } from './outbox'
-import { localTimeline, syncStore } from '../lib/photoStore'
+import { storeSize, syncStore, timeline, whenStoreReady } from '../lib/photoStore'
 import { broadcastViewed } from '../lib/itemEvents'
 import type { AlbumList, Highlights, Item, TimelineSource, AlbumSort, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
@@ -129,7 +129,12 @@ export const api = {
   featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
   highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
   /** 照片分析(见 analysis/):进度、待分析的照片、上报结果 */
-  analysisStatus: () => request<{ total: number; pending: number; clipModel: string; faceModel: string }>('/api/analysis/status'),
+  // 服务器只回分析过多少张(读一行计数);总数用本地照片库的张数,不用服务器数全库
+  analysisStatus: async () => {
+    const [s] = await Promise.all([request<{ done: number; clipModel: string; faceModel: string }>('/api/analysis/status'), whenStoreReady()])
+    const total = storeSize()
+    return { total, pending: Math.max(0, total - s.done), clipModel: s.clipModel, faceModel: s.faceModel }
+  },
   /** cursor:上一批返回的 next;返回的 next 为 null 表示找完了 */
   analysisPending: (limit: number, skip: string[], cursor: string | null) =>
     request<{ items: Item[]; next: string | null }>(`/api/analysis/pending${qs({ limit, skip: skip.join(',') || undefined, cursor: cursor ?? undefined })}`),
@@ -201,12 +206,12 @@ export const api = {
 
   // ---------- 时间线:全在本地照片库里算(见 lib/photoStore),后端只负责同步数据 ----------
   /** 每个月多少张,按当前排序方向排好 */
-  buckets: async (src: TimelineSource) => (await localTimeline(src)).buckets(),
+  buckets: (src: TimelineSource) => timeline.buckets(src),
   /** 从某个月的第 skip 张开始取 limit 张(不够会接着取后面月份的) */
-  slice: async (src: TimelineSource, month: string, skip: number, limit: number) => (await localTimeline(src)).slice(month, skip, limit),
+  slice: (src: TimelineSource, month: string, skip: number, limit: number) => timeline.slice(src, month, skip, limit),
   /** 按优先级找第一张在当前条件里的照片,返回它所在的月和月内排在它前面的张数 */
-  locateIds: async (src: TimelineSource, ids: string[]) => (await localTimeline(src)).locateIds(ids),
+  locateIds: (src: TimelineSource, ids: string[]) => timeline.locateIds(src, ids),
   /** 某个时刻在当前条件下的位置:所在的月,和月内排在它前面的张数 */
-  locateTime: async (src: TimelineSource, time: number) => (await localTimeline(src)).locateTime(time),
+  locateTime: (src: TimelineSource, time: number) => timeline.locateTime(src, time),
 
 }

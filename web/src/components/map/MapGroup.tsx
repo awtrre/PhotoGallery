@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
 import type { Item, MapItem } from '../../api/types'
 import { api } from '../../api/client'
-import { localTimeline } from '../../lib/photoStore'
+import { timeline } from '../../lib/photoStore'
 import { broadcastItems } from '../../lib/itemEvents'
 import { flagChanges } from '../../lib/flags'
 import Header from '../common/Header'
@@ -124,8 +124,9 @@ export default function MapGroup({
   useEffect(() => {
     if (!q) return
     let live = true
-    localTimeline({ kind: 'photos', query: { q } })
-      .then((t) => live && setFound({ q, ids: new Set(t.all().map((x) => x.id)), err: null }))
+    timeline
+      .all({ kind: 'photos', query: { q } })
+      .then((list) => live && setFound({ q, ids: new Set(list.map((x) => x.id)), err: null }))
       .catch((e) => live && setFound({ q, ids: null, err: errText(e) }))
     return () => {
       live = false

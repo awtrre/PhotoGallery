@@ -98,7 +98,7 @@ function ortWasmParts(): Plugin {
 
 /**
  * 断网也能打开(sw-template.js):构建时把这次产物里的程序文件清单填进去,产出 dist/sw.js。
- * 分析模型(.onnx / .wasm)和只在上传时才用的 heic-to 不预先存(太大),用到时再存
+ * 分析模型(.onnx / .wasm)和只在上传时才用的 heic-to 不预先存(太大),用到时再存;本地照片库的 sqlite3.wasm 要预先存(断网也要能打开)
  */
 function serviceWorker(): Plugin {
   return {
@@ -106,7 +106,7 @@ function serviceWorker(): Plugin {
     apply: 'build',
     generateBundle(_, bundle) {
       const files = Object.keys(bundle)
-        .filter((f) => f.startsWith('assets/') && /\.(m?js|css|svg|png|woff2?)$/.test(f) && !/heic-to/.test(f))
+        .filter((f) => f.startsWith('assets/') && (/\.(m?js|css|svg|png|woff2?)$/.test(f) || /\/sqlite3-[^/]*\.wasm$/.test(f)) && !/heic-to/.test(f))
         .map((f) => '/' + f)
         .sort()
       const list = ['/manifest.webmanifest', '/favicon.svg', '/icons.svg', '/apple-touch-icon.png', '/apple-touch-icon-dark.png', ...files]
@@ -124,8 +124,8 @@ export default defineConfig(({ mode }) => {
     // ortWasmParts / analysisModels 给分析 Worker 用:开发时 Worker 走主插件链,构建时走 worker.plugins,两处都要挂
     plugins: [react(), tailwindcss(), ortWasmParts(), analysisModels(), serviceWorker()],
     worker: { format: 'es', plugins: () => [ortWasmParts(), analysisModels()] },
-    // @jsquash/webp 的 wasm 文件靠 import.meta.url 定位,不能被预打包,否则开发时 Safari 里加载不到
-    optimizeDeps: { exclude: ['@jsquash/webp'] },
+    // @jsquash/webp、sqlite-wasm 的 wasm 文件靠 import.meta.url 定位,不能被预打包,否则开发时加载不到
+    optimizeDeps: { exclude: ['@jsquash/webp', '@sqlite.org/sqlite-wasm'] },
     // onnxruntime-web/webgpu 默认入口会把 29MB 的 wasm 原样打进产物(超过 Cloudflare 站点单文件 25MB 的上限);
     // 换成不带 wasm 的入口,wasm 由上面的 ortWasmParts 切段放进产物
     // 手机用的纯 CPU 入口同理(它的 wasm 15MB,没超上限,Worker 里用 ?url 引用,原样放进产物)

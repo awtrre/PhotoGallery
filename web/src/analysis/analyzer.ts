@@ -136,7 +136,7 @@ function patchRow(id: string, patch: Partial<Row>) {
   set({ rows: state.rows.map((r) => (r.id === id ? { ...r, ...patch } : r)) })
 }
 
-// 进度只在打开 App、打开面板、待分析取完时向服务器要(数一次要读几千行,D1 免费额度按读的行数算);平时按上报结果自己扣减
+// 进度只在打开 App、打开面板、待分析取完时向服务器要(服务器只读一行计数,总数用本地照片库的张数);平时按上报结果自己扣减
 async function refreshStatus() {
   try {
     const s = await api.analysisStatus()
