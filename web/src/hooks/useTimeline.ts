@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Bucket, Item, TimelineSource } from '../api/types'
 import { useLatest } from './useLatest'
-import { onAlbumAdd, onItemsChanged } from '../lib/itemEvents'
+import { onAlbumAdd, onItemsChanged, onViewed } from '../lib/itemEvents'
+import { localTimelineNow } from '../lib/photoStore'
 
 /**
  * 时间线(按位置加载)。
@@ -79,11 +80,11 @@ function fits(st: State, from: number, got: Item[], want: number): boolean {
 }
 
 /** 按 Snap 在新条件下找位置:先找共同的照片,没有就按时间 */
-async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], snap: Snap, signal: AbortSignal): Promise<{ index: number; scrY: number; col: number } | null> {
+async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], snap: Snap): Promise<{ index: number; scrY: number; col: number } | null> {
   const total = starts[starts.length - 1]
   if (!total || !snap.entries.length) return null
   const byMonth = new Map(buckets.map((b, k) => [b.month, k]))
-  const r = await api.locateIds(src, snap.entries.slice(0, 40).map((e) => e.id), signal)
+  const r = await api.locateIds(src, snap.entries.slice(0, 40).map((e) => e.id))
   if (r.hit) {
     const k = byMonth.get(r.hit.month)
     const e = snap.entries.find((x) => x.id === r.hit!.id)!
@@ -95,7 +96,7 @@ async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], 
   const k = byMonth.get(m)
   const { scrY, col } = snap.entries[0]
   if (k !== undefined) {
-    const t = await api.locateTime(src, snap.time, signal)
+    const t = await api.locateTime(src, snap.time)
     return { index: Math.min(total - 1, starts[k] + t.before), scrY, col }
   }
   // 那个月在新条件下没有照片:落在按排序方向紧接着的那个月的开头
@@ -109,9 +110,18 @@ async function locate(src: TimelineSource, buckets: Bucket[], starts: number[], 
  *  albumId = 这是哪个相册(加进这个相册的照片插进来) */
 export type Follow = { keep?: (i: Item) => boolean; accept?: (i: Item) => boolean; albumId?: string }
 
+/** 本地库已经能用时,直接排好整条时间线(第一次渲染就有全部照片,不用再分块取) */
+function stateNow(src: TimelineSource | null, key: string): State | null {
+  const t = src ? localTimelineNow(src) : null
+  if (!t) return null
+  const { buckets } = t.buckets()
+  return { key, buckets, starts: startsOf(buckets), items: t.all(), place: { seq: 1, index: 0, scrY: 0, col: 0, top: true, snap: null }, error: null }
+}
+
 export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { snapshot?: () => Snap | null; follow?: Follow } = {}) {
   const key = keyOf(src)
-  const [st, setSt] = useState<State>(EMPTY_STATE)
+  // 打开时本地库已经好了:第一次渲染就把照片放好,在打开动画开始前一次排完(不然照片在动画头几帧里分几次塞进来,和动画抢主线程,一开始会顿一下)
+  const [st, setSt] = useState<State>(() => stateNow(src, key) ?? EMPTY_STATE)
   const stRef = useRef(st)
   stRef.current = st
   const srcRef = useRef(src)
@@ -181,7 +191,7 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
       const my = gen.current
       inflight.current.set(blk, { ctl, gen: my })
       api
-        .slice(cur, s.buckets[k].month, from - s.starts[k], count, ctl.signal)
+        .slice(cur, s.buckets[k].month, from - s.starts[k], count)
         .then(({ items: got }) => {
           if (my !== gen.current) return
           const now = stRef.current
@@ -226,12 +236,18 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
   )
   const release = useCallback((channel: string) => {
     delete wanted.current[channel]
-  }, [])
+    if (channel === 'viewer' && recentDirty.current) window.setTimeout(() => resortRef.current(), 600) // 等查看器关闭的动画放完
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---------- 换列表 ----------
   const prevKey = useRef('')
   useEffect(() => {
     if (!src) return
+    // 第一次渲染时已经排好了:不再取一遍(再取会在打开动画中途重新渲染一次)
+    if (!prevKey.current && stRef.current.key === key && key) {
+      prevKey.current = key
+      return
+    }
     const cur = src
     const old = stRef.current
     const fromKey = prevKey.current
@@ -259,12 +275,12 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
 
     void (async () => {
       try {
-        const { buckets } = await api.buckets(cur, ctl.signal)
+        const { buckets } = await api.buckets(cur)
         const starts = startsOf(buckets)
         const total = starts[starts.length - 1]
         const items: (Item | undefined)[] = new Array(total)
         let place: Place | null = null
-        const hit = snap ? await locate(cur, buckets, starts, snap, ctl.signal) : null
+        const hit = snap ? await locate(cur, buckets, starts, snap) : null
         if (hit) place = { seq: 0, ...hit, center: !!focus, top: !!snap?.top, snap: focus ? null : snap }
         // 落点附近先取一段(落点前面一屏多、后面一屏多),换过去时屏幕上直接就是照片。
         // Show in All Photos 不等:知道位置就跳过去,照片由 pump 接着加载(先显示 Loading)
@@ -273,7 +289,7 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
         const count = Math.min(2 * BLOCK, total - from)
         if (count > 0 && !focus) {
           const k = bucketAt(starts, from)
-          const { items: got } = await api.slice(cur, buckets[k].month, from - starts[k], count, ctl.signal)
+          const { items: got } = await api.slice(cur, buckets[k].month, from - starts[k], count)
           for (let j = 0; j < got.length && from + j < total; j++) items[from + j] = got[j]
         }
         if (my !== gen.current) return
@@ -412,6 +428,31 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
 
   /** 重新取一遍(上传完成后、出错后重试):屏幕上的照片留在原位 */
   const reload = useCallback(() => setReloadTick((n) => n + 1), [])
+
+  // Recently Viewed 开着(哪怕盖在下面、切到了别的标签页)时又看了照片:按本地库重新排一遍、回到最前面,刚看的在第一张。
+  // "看过"不走 onItemsChanged(那只改照片本身,不换顺序)。这个列表自己的查看器开着(在 Recently Viewed 里翻着看)时先不排,
+  // 不然正在看的照片在查看器底下跟着挪位置;查看器关掉(release('viewer'))再排
+  const isRecent = !!(src?.query as { recent?: unknown } | undefined)?.recent
+  const recentDirty = useRef(false)
+  const resort = useCallback(() => {
+    recentDirty.current = false
+    const k = stRef.current.key
+    const next = k ? stateNow(srcRef.current, k) : null
+    if (!next) return
+    gen.current++
+    setSt((p) => (p.key === k ? { ...next, place: { ...next.place!, seq: (p.place?.seq ?? 0) + 1 } } : p))
+  }, [])
+  const resortRef = useLatest(resort)
+  useEffect(
+    () =>
+      isRecent
+        ? onViewed(() => {
+            if (wanted.current.viewer) recentDirty.current = true
+            else resortRef.current()
+          })
+        : undefined,
+    [isRecent, resortRef],
+  )
   const retry = useCallback(() => {
     if (stRef.current.key === key) {
       setSt((p) => ({ ...p, error: null }))

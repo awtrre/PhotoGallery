@@ -1156,7 +1156,7 @@ export default function CollectionsPage({
           onSaved={(a) => {
             setSheet(null)
             const old = albums.albums.find((x) => x.id === a.id)
-            if (old) albums.patch(a.id, { name: a.name, ...(a.cover ? { cover: a.cover } : {}), count: old.count + (a.added ?? 0) }) // 已有的相册:先按新的显示
+            if (old) albums.patch(a.id, { name: a.name, ...(a.cover ? { cover: a.cover, own: true } : {}), count: old.count + (a.added ?? 0) }) // 已有的相册:先按新的显示
             mutated()
           }}
         />

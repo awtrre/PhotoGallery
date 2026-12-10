@@ -1,3 +1,4 @@
+import { syncStore } from './lib/photoStore'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { App, Glass } from 'konsta/react'
 import PhotoGrid, { type PhotoGridHandle, type TileRect } from './components/PhotoGrid'
@@ -130,8 +131,9 @@ export default function Shell() {
   const applyUploads = () => {
     const { reload } = uploader.take()
     setUploadOpen(false)
-    photos.reload()
-    if (reload) setTimeout(photos.reload, 12_000) // zip 在后端后台解压转换,过一会儿再刷新一次
+    // 先把新照片同步进本地照片库,再重新取
+    void syncStore().then(photos.reload)
+    if (reload) setTimeout(() => void syncStore().then(photos.reload), 12_000) // zip 在后端后台解压转换,过一会儿再刷新一次
   }
 
   // 查看器:点瀑布流里的照片打开,左右翻的范围是点开那张附近已经加载的照片,翻到两头会接着加载

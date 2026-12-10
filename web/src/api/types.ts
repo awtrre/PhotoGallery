@@ -33,8 +33,6 @@ export type PhotoInfo = Record<string, string | number | undefined> & { lat?: nu
 
 export type Tag = { name: string }
 
-export type PhotoPage = { items: Item[]; nextCursor: string | null }
-
 export type PhotoQuery = {
   view?: 'home' | 'favorite' | 'archived'
   favorite?: boolean // 只看收藏的,和 view=archived 一起用 = 收藏了又归档了的
@@ -59,12 +57,6 @@ export type PhotoQuery = {
   memory?: string // 回忆 id:回忆选的照片(去掉移出的)
   day?: number // 某个逻辑日拍的(凌晨 4 点到次日 4 点;编号 = floor((taken_at − 4 小时) / 1 天))
   order?: 'asc' | 'desc' | 'added' // asc = 从旧到新,默认 desc;added = 按加入先后(收藏 / 归档的时间),最近的在前
-  cursor?: string | null
-  /** 不带 cursor 的第一页:一次返回从最前面到这张照片(id)或这个时刻(毫秒)为止、再多一页的全部(最多 3000 张),省得一页页请求去找那个位置。带了 cursor 的翻页不看这两个参数 */
-  until?: string
-  untilTime?: number
-  limit?: number
-  refresh?: number // 只用来让列表重新加载(上传完成后加一);后端会忽略它,但换了网址就不会读到浏览器缓存的旧总数
 }
 
 /** 详情里的相册集(含自动生成的) */
@@ -85,7 +77,7 @@ export type UploadPart = 'thumb' | 'preview' | 'converted' | 'original'
 export type UploadCommit = { id: string; item: Item | null }
 
 /** 相册集列表里的一项(含自动生成的);count 包含已归档的照片;cover 为 null 表示没有可显示的照片 */
-export type AlbumSummary = { id: string; name: string; count: number; createdAt: number; updatedAt: number; cover: { id: string; thumb: string; /** 人物封面:按人脸框裁(见 FaceCover) */ crop?: FaceCrop } | null; /** 名字下面的一行小字(Recent Days 的地点) */ subtitle?: string; /** 收藏的人:名字前面一个小爱心(照苹果) */ favorite?: boolean }
+export type AlbumSummary = { id: string; name: string; count: number; createdAt: number; updatedAt: number; cover: { id: string; thumb: string; /** 人物封面:按人脸框裁(见 FaceCover) */ crop?: FaceCrop } | null; /** 名字下面的一行小字(Recent Days 的地点) */ subtitle?: string; /** 收藏的人:名字前面一个小爱心(照苹果) */ favorite?: boolean; /** 相册:封面是自己选的(本地算封面时不换) */ own?: boolean }
 
 /** Collections 首页的 Featured Photos 和 Recent Days(/api/collections/highlights)。days 新的在前;place 是当天最主要的地点,没有地点时 tag 是当天最多的标签 */
 export type Highlights = { today: number; featured: Item[]; days: Day[]; trips?: Trip[]; memories?: Memory[] }
@@ -99,10 +91,8 @@ export type Memory = { id: string; type: string; title: string; subtitle: string
  *  title 是目的地(suspected 的为 null);count 是摄影类照片数;ongoing = 还在旅行中 */
 export type Trip = { id: string; start: number; end: number; status: 'trip' | 'suspected'; title: string | null; count: number; cover: { id: string; thumb: string } | null; ongoing: boolean }
 
-export type AlbumList = { albums: AlbumSummary[]; counts: { favorite: number; archived: number } }
+export type AlbumList = { albums: AlbumSummary[] }
 
-/** 一个相册集里的照片(含已归档的,条目里 archived 为 true),按拍摄时间从新到旧 */
-export type AlbumPhotoPage = { album: { id: string; name: string }; items: Item[]; nextCursor: string | null; total?: number /* 只有第一页(不带 cursor)才有:当前筛选下相册里一共多少张 */ }
 
 /** 相册集页的排序:modified = 最后修改时间从新到旧(默认),name = 名字 A 到 Z */
 export type AlbumSort = 'modified' | 'name'
@@ -127,7 +117,7 @@ export type TimelineSource = { kind: 'photos'; query: PhotoQuery } | { kind: 'al
  *  相册集:id = 'album:' + 相册集 ID,album 和相册集列表里的一项一样;
  *  一个人 / 一次旅行 / 一条回忆 / 某一天:id = 'person:' / 'trip:' / 'memory:' / 'day:' + ID,和 People、Trips、Memories、Recent Days 里的一项一样(回忆下了架、删掉了,某一天过了 30 天,也照样在) */
 export type Pin =
-  | { id: string; cover: AlbumSummary['cover'] }
+  | { id: string; cover: AlbumSummary['cover']; /** 自己选的封面(智能集合) */ own?: string }
   | { id: string; album: AlbumSummary }
   | { id: string; person: Person }
   | { id: string; trip: Trip }

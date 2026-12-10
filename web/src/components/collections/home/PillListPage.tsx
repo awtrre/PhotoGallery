@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Glass } from 'konsta/react'
 import Header from '../../common/Header'
 import ScrollBar from '../../common/ScrollBar'
@@ -9,7 +9,7 @@ import { DoneButton } from '../shared/EditSheet'
 import ReorderList from './ReorderList'
 import { useLatest } from '../../../hooks/useLatest'
 import { softShadow } from '../../glassStyle'
-import { api } from '../../../api/client'
+import { smartCounts, useStoreVersion } from '../../../lib/photoStore'
 import type { OpenFrom } from '../albums/AlbumTile'
 import { PILL_PIN } from '../pinned/pins'
 import { pillTile, type Pill } from './sections'
@@ -48,17 +48,9 @@ export default function PillListPage({
   const [editing, setEditing] = useState(false)
   const editingRef = useLatest(editing)
   const { root, exit, cover, veil } = usePageShell(zoom, onBack, () => editingRef.current || blocked())
-  const [counts, setCounts] = useState<Record<string, number> | null>(null)
-  useEffect(() => {
-    let live = true
-    api
-      .collectionCounts()
-      .then((r) => live && setCounts(r.counts))
-      .catch(() => {}) // 数不出来就不显示张数
-    return () => {
-      live = false
-    }
-  }, [])
+  // 张数:在本地照片库里数(本地库还没好时不显示)
+  const v = useStoreVersion()
+  const counts = useMemo(() => smartCounts(), [v]) // eslint-disable-line react-hooks/exhaustive-deps -- v:本地库变了就重数
   const open = (label: string) => (e: MouseEvent<HTMLButtonElement>) => onOpen(label, { rect: e.currentTarget.getBoundingClientRect(), radius: ROW_R })
 
   return (

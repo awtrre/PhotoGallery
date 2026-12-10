@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Pin } from '../api/types'
 import { readJSON, writeJSON } from '../lib/cache'
+import { albumLocal, smartCover, useStoreVersion, whenStoreReady } from '../lib/photoStore'
 
 // ---------------------------------------------------------------------------
 // Collections 页的 Pinned:和相册集列表一样,先显示本地缓存(内存 + localStorage,含封面),再在后台静默更新;
-// 改动(固定、取消固定、排序)先在本地改好马上显示,再整体存到后端,失败就重新取一遍后端的
+// 改动(固定、取消固定、排序)先在本地改好马上显示,再整体存到后端,失败就重新取一遍后端的。
+// 智能集合和相册的封面、张数用本地照片库算(收藏、加进相册……马上就变),人物、旅行、回忆、某一天照旧用后端给的
 // ---------------------------------------------------------------------------
+
+/** 换成本地算的封面 / 张数(本地算不了的照旧) */
+function localPin(p: Pin): Pin {
+  if ('album' in p) {
+    const album = albumLocal(p.album)
+    return album === p.album ? p : { ...p, album }
+  }
+  if ('cover' in p) {
+    const cover = smartCover(p.id, p.own)
+    return cover === undefined || (cover?.id ?? null) === (p.cover?.id ?? null) ? p : { ...p, cover }
+  }
+  return p
+}
 
 const KEY = 'pins.cache'
 let mem: Pin[] | null = null
@@ -29,15 +44,17 @@ export function usePins(active: boolean) {
       alive.current = false
     }
   }, [])
+  // 存的是本地算好封面的版本:下次打开直接有封面,不先灰一下
   const apply = (list: Pin[]) => {
-    keep(list)
-    setPins(list)
+    const out = list.map(localPin)
+    keep(out)
+    setPins(out)
   }
 
   const reload = useCallback(async () => {
     const my = ++seq.current
     try {
-      const r = await api.pins()
+      const [r] = await Promise.all([api.pins(), whenStoreReady()]) // 智能集合的封面在本地算:等本地库读出来再换,不闪灰
       if (!alive.current || my !== seq.current) return
       apply(r.pins)
       setError(null)
@@ -69,12 +86,18 @@ export function usePins(active: boolean) {
     [reload],
   )
   /** 智能集合换封面(Make Key Photo、⋯ 里选封面) */
-  // 先换成这张(不等后端);恢复默认(null)时要等后端算出是哪张
+  // 先换成这张(不等后端);恢复默认(null)时本地算出最新的一张(本地库还没好就等后端)
   const setCover = useCallback(async (id: string, asset: { id: string; thumb: string } | null) => {
-    if (asset) {
-      const list = readPins() ?? []
-      apply(list.map((p) => (p.id === id && 'cover' in p ? { ...p, cover: { id: asset.id, thumb: asset.thumb } } : p)))
-    }
+    const list = readPins() ?? []
+    apply(
+      list.map((p) => {
+        if (p.id !== id || !('cover' in p)) return p
+        if (asset) return { ...p, cover: { id: asset.id, thumb: asset.thumb }, own: asset.id }
+        const rest = { ...p }
+        delete rest.own
+        return rest
+      }),
+    )
     const my = ++seq.current
     try {
       const r = await api.pinCover(id, asset?.id ?? null)
@@ -93,5 +116,7 @@ export function usePins(active: boolean) {
       return next
     })
   }, [])
-  return { pins, loaded, error, reload, save, setCover, drop }
+  const v = useStoreVersion()
+  const shown = useMemo(() => pins.map(localPin), [pins, v]) // eslint-disable-line react-hooks/exhaustive-deps -- v:本地库变了就重算
+  return { pins: shown, loaded, error, reload, save, setCover, drop }
 }

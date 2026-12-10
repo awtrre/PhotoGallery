@@ -1,6 +1,7 @@
 import { Glass } from 'konsta/react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../../api/client'
+import { geoNear, whenStoreReady } from '../../lib/photoStore'
 import { patchAlbumEverywhere } from '../../hooks/useAlbums'
 import { broadcastAlbumAdd } from '../../lib/itemEvents'
 import { nearbyPlaces, searchPlaces, type PlaceHit } from '../../api/places'
@@ -190,7 +191,10 @@ export function AdjustLocationSheet({ current, coords, takenAt, onSubmit, onClos
   useEffect(() => {
     if (coords) return
     let live = true
-    api.geoNear(takenAt).then((r) => live && r.near && setNearby(r.near)).catch(() => {})
+    void whenStoreReady().then(() => {
+      const near = geoNear(takenAt)
+      if (live && near) setNearby(near)
+    })
     return () => {
       live = false
     }

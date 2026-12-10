@@ -67,6 +67,7 @@ async function pump() {
         } catch {}
         waiters.get(op.id)?.resolve(res)
         waiters.delete(op.id)
+        settled.forEach((f) => f(op, true))
       } catch (e) {
         const f = e as Failure
         const status = typeof f?.status === 'number' ? f.status : 0
@@ -86,6 +87,7 @@ async function pump() {
         save()
         waiters.get(op.id)?.reject(e)
         waiters.delete(op.id)
+        settled.forEach((f) => f(op, false))
         window.dispatchEvent(new CustomEvent('pg:outbox-failed', { detail: { path: op.path, message: f?.message ?? String(e) } }))
       }
     }
@@ -94,6 +96,21 @@ async function pump() {
     settleIdle()
   }
 }
+
+/** 一条改动发完了(ok = 服务器收了;false = 明确不收、丢掉了)。本地照片库(lib/photoStore)据此决定什么时候不再叠这条改动 */
+type Settled = (op: OutboxOp, ok: boolean) => void
+const settled = new Set<Settled>()
+export function onOutboxSettled(fn: Settled) {
+  settled.add(fn)
+  return () => void settled.delete(fn)
+}
+/** 放进一条改动时马上调用(本地照片库立刻叠上这条,列表不等) */
+let queuedHook: ((op: OutboxOp) => void) | null = null
+export function onOutboxQueued(fn: (op: OutboxOp) => void) {
+  queuedHook = fn
+}
+/** 还没发出去的改动(按顺序) */
+export const pendingOps = (): readonly OutboxOp[] => queue
 
 /** 由 client.ts 在启动时接上真正的发送函数 */
 export function setOutboxSender(send: Send) {
@@ -112,6 +129,7 @@ export function enqueue<T>(path: string, method: string, json?: unknown): Promis
   seq++
   save()
   const p = new Promise<T>((resolve, reject) => waiters.set(op.id, { resolve: resolve as (v: unknown) => void, reject }))
+  queuedHook?.(op)
   void pump()
   return p
 }

@@ -356,7 +356,7 @@ export type TileRect = { x: number; y: number; w: number; h: number; r: number }
 
 /** 父组件通过 ref 调用:zoom('in') 少一档栏数(照片变大),zoom('out') 多一档。
  *  查看器用的三个:getRect(id) 照片格子现在在屏幕的哪里(按排版算出来的,格子没挂载 / 在屏幕外也能算;列表里没有这张照片返回 null);
- *  hide(id) 把这张照片的格子留成空位(传 null 恢复);reveal(id) 如果这张照片滚出了可视区,就把它滚到可视区中间(查看器里翻到别的照片后,关闭前调用) */
+ *  hide(id) 把这张照片的格子留成空位(传 null 恢复);reveal(id) 如果这张照片整个滚出了可视区(一点都没露出来),就把它滚到可视区中间(查看器翻页、关闭前调用;还露着一点就不动) */
 export type PhotoGridHandle = {
   zoom: (dir: 'in' | 'out') => void
   getRect: (id: string) => TileRect | null
@@ -826,7 +826,9 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
       if (!p) return
       const { top, bottom } = gridPad.current
       const sy = top + p.y - el.scrollTop // 照片顶边在滚动容器视口里的 y
-      if (!center && sy >= top - 1 && sy + p.h <= el.clientHeight - bottom + 1) return // 已经完整在可视区里(center = true 时不管在不在,都滚到正中间)
+      // 在屏幕里还露着一点(哪怕只露在顶栏 / 标签栏后面)就不动,照片飞回它现在的位置;整张出了屏幕才滚到正中间
+      // (center = true 时不管在不在,都滚到正中间)
+      if (!center && sy + p.h > 0 && sy < el.clientHeight) return
       const max = Math.max(0, layouts[cols].total + top + bottom - el.clientHeight)
       el.scrollTop = clamp(p.y + p.h / 2 - (el.clientHeight - top - bottom) / 2, 0, max)
       placedTop.current = null

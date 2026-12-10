@@ -4,6 +4,7 @@ import type { Item } from '../api/types'
 // 不等后端;后端的结果由发件箱写进去,之后重新取的时候也是改过的。和换封面一样:先改界面,失败(被拒)才改回来
 const ITEMS = 'pg:items-changed'
 const ALBUM_ADD = 'pg:album-add'
+const VIEWED = 'pg:viewed'
 
 export type ItemsChange = { items: Item[]; changes: Partial<Item> }
 export type AlbumAdd = { albumId: string; items: Item[] }
@@ -25,4 +26,11 @@ export const onAlbumAdd = (fn: (e: AlbumAdd) => void) => {
   const h = (e: Event) => fn((e as CustomEvent<AlbumAdd>).detail)
   window.addEventListener(ALBUM_ADD, h)
   return () => window.removeEventListener(ALBUM_ADD, h)
+}
+
+/** 在查看器里看了一张(记进了 Recently Viewed):开着的 Recently Viewed 列表重新排一遍,刚看的到最前面 */
+export const broadcastViewed = () => window.dispatchEvent(new Event(VIEWED))
+export const onViewed = (fn: () => void) => {
+  window.addEventListener(VIEWED, fn)
+  return () => window.removeEventListener(VIEWED, fn)
 }

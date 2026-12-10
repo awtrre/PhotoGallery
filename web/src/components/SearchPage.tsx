@@ -5,7 +5,7 @@ import FilterMenu, { type LibraryOptions } from './FilterMenu'
 import { useTimeline, useViewerList } from '../hooks/useTimeline'
 import { useLibraryOptions, buildQuery } from '../hooks/useLibraryOptions'
 import { useTagSuggestions } from '../lib/tagSuggest'
-import { api } from '../api/client'
+import { localTimeline } from '../lib/photoStore'
 import type { AlbumSummary, Item, TimelineSource } from '../api/types'
 import PhotoViewer from './viewer/PhotoViewer'
 import { usePhotoMenu } from './photoMenu/usePhotoMenu'
@@ -280,10 +280,9 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
     const hit = covers.current.get(text)
     if (hit !== undefined) return apply(hit)
     // 兜底查询要带上当前的筛选条件,否则筛选后没结果的关键词会被不带筛选的查询"救活"
-    api
-      .photos(buildQuery(opts, { q: text, limit: 1 }))
-      .then((page) => {
-        const thumb = page.items[0]?.thumb ?? null
+    localTimeline({ kind: 'photos', query: buildQuery(opts, { q: text }) })
+      .then((t) => {
+        const thumb = t.all()[0]?.thumb ?? null
         if (!thumb && filtered) return // 筛选下没有:不留痕迹,也不移除别的条件下留下的记录
         covers.current.set(text, thumb)
         apply(thumb)

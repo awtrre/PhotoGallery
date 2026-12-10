@@ -811,8 +811,8 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
   useEffect(() => {
     if (!cur || !S.current.started) return
     grid.current?.hide(cur.id)
-    // 点开的那张不滚(关闭时也是原来在哪就回哪):缩略图现成时起飞是同步的,这里会在打开的同一刻跑,底下露出一半的格子会让瀑布流跟着往上走
-    if (cur.id !== startId) grid.current?.reveal(cur.id)
+    // 不管是不是点开的那张、翻没翻过页,都一样:这张在瀑布流里还露着一点就不动,整张出了屏幕才滚到中间(见 PhotoGrid 的 reveal)
+    grid.current?.reveal(cur.id)
   }, [cur?.id, grid]) // eslint-disable-line react-hooks/exhaustive-deps
   // 查看器没走关闭动画就没了(All Photos of 某某、Show in All Photos、打开相册……):网格里藏起来的那一格放回来,
   // 不然回到那个网格时这里一直是个黑洞。走了关闭动画的,这时格子已经放回来了,再放一次没影响
@@ -1132,8 +1132,8 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
     setLive('off')
     videoRef.current?.pause()
     s.busy = true
-    // 没翻到别的照片:瀑布流不动,原来在哪就飞回哪(不挪到中间);翻过页才保证这张在可视区里(翻页时已经滚过了,这里只是保险)
-    if (cur.id !== startId) grid.current?.reveal(cur.id)
+    // 还露着一点就飞回原处,整张出了屏幕才滚到中间(翻页时已经滚过了,这里只是保险)
+    grid.current?.reveal(cur.id)
     const rect = grid.current?.getRect(cur.id) ?? null
     // 照片一直在上面飞回去,标题栏 / 标签栏在它下面显出来;只有压着目标格子的那几个趁看不见时提到上面,照片落地时正好在它们下面
     lift.current?.close(rect ? { left: rect.x, top: rect.y, width: rect.w, height: rect.h } : null)
@@ -1159,7 +1159,7 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
   /** 开始下拉 / 捏合关闭的那一刻(背景还没变淡),先把瀑布流滚到这张照片的位置,松手后照片就直接飞到最终的格子,不会从下面跳到中间 */
   const prereveal = () => {
     const c = listRef.current[idxRef.current]
-    if (c && c.id !== startId) grid.current?.reveal(c.id) // 没翻页:原来在哪就回哪
+    if (c) grid.current?.reveal(c.id) // 还露着一点就不动
   }
   const closeRef = useLatest(closeViewer)
 

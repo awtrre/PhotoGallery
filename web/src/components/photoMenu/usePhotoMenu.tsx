@@ -83,7 +83,7 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
       showInLibrary: c.onShowInLibrary && (() => latest().onShowInLibrary?.(item)),
       makeKey: c.album
         ? () => {
-            patchAlbumEverywhere(c.album!.id, { cover: { id: item.id, thumb: item.thumb } }) // 先换上,后台存
+            patchAlbumEverywhere(c.album!.id, { cover: { id: item.id, thumb: item.thumb }, own: true }) // 先换上,后台存
             void api.albumCover(c.album!.id, item.id).then(() => latest().album?.onKeyChanged(), fail)
           }
         : c.onMakeKey && (() => void latest().onMakeKey?.(item).catch(fail)),

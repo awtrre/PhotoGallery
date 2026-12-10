@@ -7,6 +7,7 @@ import { installKeyboardSafe } from './components/common/viewport'
 import { installHScrollDrag } from './components/common/hscrollDrag'
 import { installSystemBars } from './components/common/systemBars'
 import { startAnalysis } from './analysis/analyzer'
+import { startStore } from './lib/photoStore'
 
 // 深浅色 + Safari 顶部状态栏、底部地址栏的颜色(见 systemBars.ts)
 installSystemBars()
@@ -33,10 +34,18 @@ document.addEventListener('selectionchange', () => {
   sel.removeAllRanges()
 })
 
+// 断网也能打开(见 sw-template.js);开发时不用,免得改了代码看到的还是旧的
+if (import.meta.env.PROD && 'serviceWorker' in navigator) window.addEventListener('load', () => void navigator.serviceWorker.register('/sw.js').catch(() => {}))
+
+const ready = () => {
+  startStore()
+  startAnalysis()
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {/* 访问口令(后端没设就直接打开);照片分析:旧照片在充电时后台补(见 analysis/analyzer.ts),登录后才启动 */}
-    <AuthGate onReady={startAnalysis}>
+    {/* 访问口令(后端没设就直接打开);照片分析:旧照片在充电时后台补(见 analysis/analyzer.ts),登录后才启动;本地照片库也是登录后才同步(见 lib/photoStore) */}
+    <AuthGate onReady={ready}>
       <App />
     </AuthGate>
   </StrictMode>,

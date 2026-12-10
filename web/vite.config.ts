@@ -96,13 +96,33 @@ function ortWasmParts(): Plugin {
   }
 }
 
+/**
+ * 断网也能打开(sw-template.js):构建时把这次产物里的程序文件清单填进去,产出 dist/sw.js。
+ * 分析模型(.onnx / .wasm)和只在上传时才用的 heic-to 不预先存(太大),用到时再存
+ */
+function serviceWorker(): Plugin {
+  return {
+    name: 'service-worker',
+    apply: 'build',
+    generateBundle(_, bundle) {
+      const files = Object.keys(bundle)
+        .filter((f) => f.startsWith('assets/') && /\.(m?js|css|svg|png|woff2?)$/.test(f) && !/heic-to/.test(f))
+        .map((f) => '/' + f)
+        .sort()
+      const list = ['/manifest.webmanifest', '/favicon.svg', '/icons.svg', '/apple-touch-icon.png', '/apple-touch-icon-dark.png', ...files]
+      const tpl = readFileSync(fileURLToPath(new URL('./sw-template.js', import.meta.url)), 'utf8')
+      this.emitFile({ type: 'asset', fileName: 'sw.js', source: tpl.replace('__PRECACHE__', JSON.stringify(list)) })
+    },
+  }
+}
+
 // 开发时把 /api 转发到后端 Worker。
 // 本地跑 `wrangler dev` 时默认是 http://localhost:8787;想直接连线上,在 web/.env.local 里写 VITE_API_TARGET=https://你的域名
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   return {
     // ortWasmParts / analysisModels 给分析 Worker 用:开发时 Worker 走主插件链,构建时走 worker.plugins,两处都要挂
-    plugins: [react(), tailwindcss(), ortWasmParts(), analysisModels()],
+    plugins: [react(), tailwindcss(), ortWasmParts(), analysisModels(), serviceWorker()],
     worker: { format: 'es', plugins: () => [ortWasmParts(), analysisModels()] },
     // @jsquash/webp 的 wasm 文件靠 import.meta.url 定位,不能被预打包,否则开发时 Safari 里加载不到
     optimizeDeps: { exclude: ['@jsquash/webp'] },

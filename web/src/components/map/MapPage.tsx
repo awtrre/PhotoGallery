@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
-import { api } from '../../api/client'
+import { mapItems, whenStoreReady } from '../../lib/photoStore'
 import type { Item, MapItem } from '../../api/types'
 import type { PhotoGridHandle } from '../PhotoGrid'
 import PhotoViewer from '../viewer/PhotoViewer'
@@ -152,9 +152,8 @@ function MapBody({
 
   useEffect(() => {
     let live = true
-    api
-      .map()
-      .then((r) => live && setAll(r.items))
+    whenStoreReady()
+      .then(() => live && setAll(mapItems()))
       .catch((e) => live && setError(e instanceof Error ? e.message : 'Couldn’t load photos'))
     return () => {
       live = false

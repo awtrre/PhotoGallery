@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { api } from '../../api/client'
+import { mapItems, whenStoreReady } from '../../lib/photoStore'
 import type { MapItem } from '../../api/types'
 
 /** Pinned 里 Map 的封面:一张地图截图(和地图页同一个底图),中间是最新一张有位置的照片的缩略图(和地图上的一样带白边和小尖角)。
@@ -116,9 +116,8 @@ function snapshot(it: MapItem, dark: boolean): Promise<string> {
 let newest: { id: string | undefined; p: Promise<MapItem | null> } | null = null
 function newestItem(coverId?: string) {
   if (!newest || (coverId && newest.id !== undefined && newest.id !== coverId)) {
-    const p = api
-      .map()
-      .then((r) => r.items[0] ?? null)
+    const p = whenStoreReady()
+      .then(() => mapItems()[0] ?? null)
       .catch(() => null)
     const n = { id: coverId, p }
     newest = n

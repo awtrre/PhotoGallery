@@ -3,8 +3,8 @@ import { spendWheelBack, wheelBackCanStart, wheelBackSpent } from './wheelBack'
 import { useLatest } from '../../hooks/useLatest'
 
 const EASE = 'cubic-bezier(0.2, 0.9, 0.25, 1)'
-// 左边缘的阴影:滑动期间固定挂着,不做动画。box-shadow 动画不能交给合成线程,手机上每帧都要重画整页(连同里面的照片),
-// 页面内容多的时候(从长条进的集合)滑动就会卡
+// 左边缘的阴影:页面开着期间一直挂着(在原位时在屏幕左边外面,看不见),不做动画、也不来回加减:
+// 页面在自己的图层里,阴影一变 Safari 就要把整页(连同几百张照片)重画进图层,正好卡在开始拖 / 滑出去的那一帧
 const SHADOW = '-12px 0 32px rgba(0,0,0,0.18)'
 
 /**
@@ -23,16 +23,38 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
     const el = root.current
     if (!el || leaving.current) return
     leaving.current = true
-    el.style.pointerEvents = 'none' // 滑出去的途中不再响应点按、滚动
+    // 滑出去的途中不再响应点按(见下面的 click):不用 pointer-events: none,它会继承,改它要把整页几百个格子的样式重算一遍
     const W = el.offsetWidth
     el.style.transform = ''
-    el.style.boxShadow = SHADOW
     const a = el.animate([{ transform: `translateX(${fromX}px)` }, { transform: `translateX(${W}px)` }], {
       duration: ms,
       easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)',
-      fill: 'forwards',
+      fill: 'both',
     })
-    a.onfinish = () => onCloseRef.current()
+    // 每一帧由主线程推进(暂停的动画手动设 currentTime,和相册页缩回封面一样),不交给浏览器自己播:
+    // Safari 开始播一段整页的动画时,会先把页面要露出的范围多画一大圈,网格里几百张同步解码的照片在这一刻一起解码,
+    // 甩一下松手时页面停在原处两三百毫秒才走。手指拖着时(也是主线程每帧改)就没有这个问题
+    a.pause()
+    const t0 = performance.now()
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      window.clearTimeout(fallback)
+      onCloseRef.current()
+    }
+    const step = (now: number) => {
+      if (done) return
+      const t = Math.min(ms, Math.max(0, now - t0))
+      a.currentTime = t
+      if (t >= ms) requestAnimationFrame(finish) // 最后一帧画出来以后再关
+      else requestAnimationFrame(step)
+    }
+    requestAnimationFrame(step)
+    const fallback = window.setTimeout(() => {
+      a.currentTime = ms
+      finish()
+    }, ms + 600) // 页面在后台时 requestAnimationFrame 不跑
   }, [onCloseRef])
 
   const exit = useCallback(() => slideOut(0), [slideOut])
@@ -42,13 +64,14 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
     const el = root.current
     if (!el) return
     for (const a of el.getAnimations()) a.cancel() // 开发模式下 effect 会跑两次
+    // 整页一直放在单独的图层里(开着期间不拿掉):页面一动,Safari 要先给它建图层、把整页照片重画进去,照片多时这一下两三百毫秒,
+    // 正好卡在右滑 / 滑出去的开头(甩一下马上松手时最明显);滑进来的动画放完它又会把图层丢掉,下次再动还得重建
+    el.style.willChange = 'transform'
     el.style.boxShadow = SHADOW
     el.animate([{ transform: `translateX(${el.offsetWidth}px)` }, { transform: 'translateX(0px)' }], {
       duration: 300,
       easing: EASE,
-    }).onfinish = () => {
-      if (!leaving.current) el.style.boxShadow = ''
-    }
+    })
   }, [])
 
   useEffect(() => {
@@ -56,18 +79,23 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
     if (!el) return
     const follow = (dx: number) => {
       el.style.transform = `translateX(${dx}px)`
-      el.style.boxShadow = dx > 0 ? SHADOW : ''
     }
     const release = (dx: number, v: number) => {
       if (dx > el.offsetWidth / 3 || v > 0.5) slideOut(dx, Math.max(140, 260 * (1 - dx / el.offsetWidth)))
       else {
         el.style.transform = ''
-        el.style.boxShadow = ''
         el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }], { duration: 240, easing: EASE })
       }
     }
 
     let g: { id: number; x: number; y: number; mode: 'none' | 'swipe' | 'skip'; lx: number; lt: number; v: number; hs: boolean } | null = null
+    // 滑出去的途中点到的不算(代替 pointer-events: none)
+    const blockWhileLeaving = (e: Event) => {
+      if (leaving.current) {
+        e.stopPropagation()
+        e.preventDefault()
+      }
+    }
     let suppressClick = false
     const down = (e: PointerEvent) => {
       if (g) {
@@ -100,7 +128,8 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
     const up = (e: PointerEvent) => {
       if (!g || e.pointerId !== g.id) return
       const swiped = g.mode === 'swipe'
-      const dx = Math.max(0, e.clientX - g.x)
+      // pointercancel 的坐标常常是 (0, 0)(和相册页 useAlbumTransition 一样):用最后一次移动的位置
+      const dx = Math.max(0, (e.type === 'pointercancel' ? g.lx : e.clientX) - g.x)
       const v = g.v
       g = null
       if (!swiped) return
@@ -163,8 +192,12 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
     window.addEventListener('pointerup', up, true)
     window.addEventListener('pointercancel', up, true)
     el.addEventListener('click', click, true)
+    el.addEventListener('click', blockWhileLeaving, true)
+    el.addEventListener('pointerdown', blockWhileLeaving, true)
     el.addEventListener('wheel', wheel, { passive: false })
     return () => {
+      el.removeEventListener('click', blockWhileLeaving, true)
+      el.removeEventListener('pointerdown', blockWhileLeaving, true)
       el.removeEventListener('touchstart', tstart, true)
       el.removeEventListener('touchmove', tmove, true)
       el.removeEventListener('pointerdown', down, true)

@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { AlbumPhotoQuery, AlbumSort, AlbumSummary, Item, PhotoQuery } from '../api/types'
 import type { LibraryOptions } from '../components/FilterMenu'
 import { readJSON, writeJSON } from '../lib/cache'
+import { albumLocal, localTimeline, useStoreVersion, whenStoreReady } from '../lib/photoStore'
 
 // ---------------------------------------------------------------------------
-// 相册集列表(含封面):先显示本地缓存(内存 + localStorage),再在后台静默更新,所以进页面封面立刻就在,不出现 Loading
+// 相册集列表(含封面):先显示本地缓存(内存 + localStorage),再在后台静默更新,所以进页面封面立刻就在,不出现 Loading。
+// 张数和封面(没自己选过封面时)用本地照片库算:加进 / 移出相册、归档马上就变
 // ---------------------------------------------------------------------------
 
 // 以前版本缓存过相册里的照片,现在不缓存了:清掉浏览器里留下的旧数据
@@ -41,10 +43,11 @@ export function useAlbums(active: boolean, sort: AlbumSort) {
   const reload = useCallback(async () => {
     const my = ++seq.current
     try {
-      const r = await api.albums(sort)
+      const [r] = await Promise.all([api.albums(sort), whenStoreReady()]) // 张数和封面在本地算:等本地库读出来再换,不闪灰
       if (!alive.current || my !== seq.current) return
-      saveAlbums(sort, r.albums)
-      setAlbums(r.albums)
+      const list = r.albums.map(albumLocal) // 存算好的版本,下次打开直接有张数和封面
+      saveAlbums(sort, list)
+      setAlbums(list)
       setError(null)
     } catch (e) {
       if (alive.current && my === seq.current) setError(e instanceof Error ? e.message : String(e))
@@ -93,7 +96,9 @@ export function useAlbums(active: boolean, sort: AlbumSort) {
     window.addEventListener(PATCH_EVENT, on)
     return () => window.removeEventListener(PATCH_EVENT, on)
   }, [patch])
-  return { albums, loaded, error, reload, remove, patch }
+  const v = useStoreVersion()
+  const shown = useMemo(() => albums.map(albumLocal), [albums, v]) // eslint-disable-line react-hooks/exhaustive-deps -- v:本地库变了就重算
+  return { albums: shown, loaded, error, reload, remove, patch }
 }
 
 /** 把菜单里的排序 / 筛选 / 显示选项换成相册接口的参数。
@@ -108,26 +113,8 @@ export function albumQuery(o: LibraryOptions, q = ''): AlbumPhotoQuery {
   }
 }
 
-/** 当前条件下相册里的全部照片(Select All 用:列表是分页加载的,没加载到的也要选上,分享时还要用到它们的文件地址) */
-export async function fetchAlbumItems(albumId: string, query: AlbumPhotoQuery): Promise<Item[]> {
-  const all: Item[] = []
-  let cursor: string | null = null
-  do {
-    const page: Awaited<ReturnType<typeof api.albumPhotos>> = await api.albumPhotos(albumId, query, cursor)
-    all.push(...page.items)
-    cursor = page.nextCursor
-  } while (cursor)
-  return all
-}
+/** 当前条件下相册里的全部照片(Select All、选封面用;在本地照片库里取) */
+export const fetchAlbumItems = async (albumId: string, query: AlbumPhotoQuery): Promise<Item[]> => (await localTimeline({ kind: 'album', albumId, query })).all()
 
-/** 同上,条件是整个照片库里的(Pinned 里的智能集合用) */
-export async function fetchPhotoItems(query: PhotoQuery): Promise<Item[]> {
-  const all: Item[] = []
-  let cursor: string | null = null
-  do {
-    const page: Awaited<ReturnType<typeof api.photos>> = await api.photos({ ...query, cursor })
-    all.push(...page.items)
-    cursor = page.nextCursor
-  } while (cursor)
-  return all
-}
+/** 同上,条件是整个照片库里的(Pinned 里的智能集合、旅行用) */
+export const fetchPhotoItems = async (query: PhotoQuery): Promise<Item[]> => (await localTimeline({ kind: 'photos', query })).all()

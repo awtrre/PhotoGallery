@@ -1,6 +1,8 @@
 import { notifyAuthRequired } from './auth'
 import { enqueue, outboxIdle, setOutboxSender, writeSeq, wroteRecently } from './outbox'
-import type { AlbumList, AlbumSummary, Bucket, Highlights, Item, TimelineSource, AlbumPhotoPage, AlbumPhotoQuery, AlbumSort, Location, MapItem, Pin, PhotoDetail, PhotoPage, PhotoQuery, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
+import { localTimeline, syncStore } from '../lib/photoStore'
+import { broadcastViewed } from '../lib/itemEvents'
+import type { AlbumList, Highlights, Item, TimelineSource, AlbumSort, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -96,22 +98,7 @@ function chunk<T>(list: T[], n: number): T[][] {
   return out
 }
 
-/** 时间线接口的地址前缀和参数(去掉翻页相关、只用来刷新的参数) */
-const timelineBase = (src: TimelineSource) => (src.kind === 'album' ? '/api/albums/photos' : '/api/photos')
-function timelineParams(src: TimelineSource): Record<string, string | number | boolean | null | undefined> {
-  const q: Record<string, unknown> = { ...src.query }
-  delete q.cursor
-  delete q.until
-  delete q.untilTime
-  delete q.limit
-  delete q.refresh
-  return { ...(q as Record<string, string | number | boolean | undefined>), albumId: src.kind === 'album' ? src.albumId : undefined }
-}
-
 export const api = {
-  photos: (query: PhotoQuery = {}, signal?: AbortSignal) => request<PhotoPage>(`/api/photos${qs({ ...query })}`, { signal }),
-  /** 当前条件下的总数(单独的接口:排序、翻页都不用重数) */
-  photoTotal: (query: PhotoQuery = {}, signal?: AbortSignal) => request<{ total: number }>(`/api/photos/total${qs({ ...query })}`, { signal }),
   detail: (id: string) => request<PhotoDetail>(`/api/assets/detail${qs({ id })}`),
   /** 收藏 / 归档 / 移出精选:超过 100 个自动分批,各批一起进发件箱 */
   favorite: (ids: string[], value: boolean) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ updated: number }>('/api/assets/favorite', 'POST', { ids: part, value }))),
@@ -141,9 +128,6 @@ export const api = {
   personReview: (id: number, yes: number[], no: number[]) => queued<object>('/api/people/review', 'POST', { id, yes, no }),
   featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
   highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
-  collectionCounts: () => request<{ counts: Record<string, number> }>('/api/collections/counts'),
-  /** 固定入口(videos、favorites、map……)的封面,不管固定没固定 */
-  collectionCovers: (ids: string[]) => request<{ covers: Record<string, AlbumSummary['cover']> }>(`/api/collections/covers?ids=${ids.map(encodeURIComponent).join(',')}`),
   /** 照片分析(见 analysis/):进度、待分析的照片、上报结果 */
   analysisStatus: () => request<{ total: number; pending: number; clipModel: string; faceModel: string }>('/api/analysis/status'),
   /** cursor:上一批返回的 next;返回的 next 为 null 表示找完了 */
@@ -151,7 +135,11 @@ export const api = {
     request<{ items: Item[]; next: string | null }>(`/api/analysis/pending${qs({ limit, skip: skip.join(',') || undefined, cursor: cursor ?? undefined })}`),
   analysisPost: (items: unknown[]) => request<{ saved: number; rejected: { id: string; error: string }[] }>('/api/analysis', { method: 'POST', json: { items } }),
   /** 记一次查看(Recently Viewed) */
-  viewed: (id: string) => request<unknown>('/api/assets/viewed', { method: 'POST', json: { id } }),
+  viewed: (id: string) => {
+    const p = queued<unknown>('/api/assets/viewed', 'POST', { id }) // 进发件箱:Recently Viewed 马上就有,断网时看的联网后补记
+    broadcastViewed()
+    return p
+  },
   caption: (id: string, caption: string) => queued<{ caption: string }>('/api/assets/caption', 'PUT', { id, caption }),
   /** 改拍摄时间:takenAt 是毫秒,和 Item.takenAt 一样,墙上时间按 UTC 记 */
   takenAt: (id: string, takenAt: number) => queued<{ takenAt: number }>('/api/assets/taken-at', 'PUT', { id, takenAt }),
@@ -175,14 +163,13 @@ export const api = {
   // ---------- 相册集 ----------
   /** 相册集列表;sort:modified(默认,最后修改时间从新到旧)或 name */
   albums: (sort: AlbumSort = 'modified') => request<AlbumList>(`/api/albums${qs({ sort })}`),
-  /** 一个相册集里的照片,支持排序和筛选(query);一页最多 200 张,翻页用 nextCursor;第一页还会带 total */
-  albumPhotos: (albumId: string, query: AlbumPhotoQuery = {}, cursor?: string | null, signal?: AbortSignal) =>
-    request<AlbumPhotoPage>(`/api/albums/photos${qs({ albumId, ...query, cursor, limit: 100 })}`, { signal }),
   /** 新建相册集,可同时放入照片(超过 100 张的部分分批加)。不放照片就别传 ids:后端不收空数组 */
   createAlbum: async (name: string, ids: string[] = []) => {
     const [first = [], ...rest] = chunk(ids, IDS_PER_CALL)
     const res = await request<{ album: { id: string; name: string } }>('/api/albums', { method: 'POST', json: first.length ? { name, ids: first } : { name } })
     for (const part of rest) await request<{ added: number }>('/api/albums/add', { method: 'POST', json: { albumId: res.album.id, ids: part } })
+    // 不走发件箱:同步回来,本地照片库里才有这个相册的照片(网络慢时最多等 3 秒)
+    if (ids.length) await Promise.race([syncStore(), new Promise((r) => setTimeout(r, 3000))])
     return res
   },
   renameAlbum: (albumId: string, name: string) => queued<{ album: { id: string; name: string } }>('/api/albums/name', 'PUT', { albumId, name }),
@@ -212,24 +199,14 @@ export const api = {
   /** 智能集合的封面;assetId 传 null 恢复默认(最新的一张) */
   pinCover: (id: string, assetId: string | null) => queued<{ pins: Pin[] }>('/api/pins/cover', 'PUT', { id, assetId }),
 
-  // ---------- 时间线(按位置加载,见后端 timelineRoutes) ----------
+  // ---------- 时间线:全在本地照片库里算(见 lib/photoStore),后端只负责同步数据 ----------
   /** 每个月多少张,按当前排序方向排好 */
-  buckets: (src: TimelineSource, signal?: AbortSignal) => request<{ buckets: Bucket[] }>(`${timelineBase(src)}/buckets${qs(timelineParams(src))}`, { signal }),
+  buckets: async (src: TimelineSource) => (await localTimeline(src)).buckets(),
   /** 从某个月的第 skip 张开始取 limit 张(不够会接着取后面月份的) */
-  slice: (src: TimelineSource, month: string, skip: number, limit: number, signal?: AbortSignal) =>
-    request<{ items: Item[] }>(`${timelineBase(src)}/slice${qs({ ...timelineParams(src), month, skip, limit })}`, { signal }),
+  slice: async (src: TimelineSource, month: string, skip: number, limit: number) => (await localTimeline(src)).slice(month, skip, limit),
   /** 按优先级找第一张在当前条件里的照片,返回它所在的月和月内排在它前面的张数 */
-  locateIds: (src: TimelineSource, ids: string[], signal?: AbortSignal) =>
-    request<{ hit: { id: string; month: string; before: number } | null }>(`${timelineBase(src)}/locate${qs({ ...timelineParams(src), ids: ids.join(',') })}`, { signal }),
+  locateIds: async (src: TimelineSource, ids: string[]) => (await localTimeline(src)).locateIds(ids),
   /** 某个时刻在当前条件下的位置:所在的月,和月内排在它前面的张数 */
-  locateTime: (src: TimelineSource, time: number, signal?: AbortSignal) =>
-    request<{ month: string; before: number }>(`${timelineBase(src)}/locate${qs({ ...timelineParams(src), time })}`, { signal }),
+  locateTime: async (src: TimelineSource, time: number) => (await localTimeline(src)).locateTime(time),
 
-  /** 前 200 个标签;prefix:以它开头的(最多 50 个) */
-  tags: (prefix?: string) => request<{ tags: { name: string; count: number }[] }>(prefix ? `/api/tags?prefix=${encodeURIComponent(prefix)}` : '/api/tags'),
-  /** 地图:所有有坐标的照片 */
-  map: (q?: string, signal?: AbortSignal) => request<{ items: MapItem[] }>(`/api/map${qs({ q })}`, { signal }),
-  /** 拍摄时间离 at 最近的一张有坐标的照片的位置,搜索地名时当参考点 */
-  geoNear: (at?: number) => request<{ near: { lat: number; lon: number; takenAt: number } | null }>(`/api/geo/near${qs({ at })}`),
-  places: () => request<{ places: { country: string | null; province: string | null; place: string | null; count: number }[] }>('/api/places'),
 }

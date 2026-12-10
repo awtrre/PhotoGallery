@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import type { Item, PhotoDetail } from '../../api/types'
-import { LivePhotoIcon, LocationPin, ScreenRecordingIcon, VideoIcon } from '../icons'
+import { LivePhotoIcon, LocationPin, ScreenRecordingIcon, ScreenshotIcon, VideoIcon } from '../icons'
 import IncludedIn from './IncludedIn'
 import { locationLines } from '../../api/places'
 
@@ -103,6 +103,8 @@ export default function DetailSheet({
     : [iso !== null ? `ISO ${iso}` : '', f35 !== null ? `${trimNum(f35)} mm` : '', fNum !== null ? `ƒ${trimNum(fNum)}` : '', exposure ? fmtShutter(exposure) : ''].filter(Boolean)
   const badge = isVideo ? (typeof info?.videoCodec === 'string' ? info.videoCodec.toUpperCase() : ext) : ext === 'HEIC' ? 'HEIF' : ext // 苹果相册把 HEIC 文件叫 HEIF
 
+  const isShot = /截图|screenshot/i.test(item.category ?? '') // 截图:标题写 Screenshot,右边是截图图标(和 Live Photo、视频一样)
+
   // ---- 地点 ----
   const loc = detail?.location
   const { title: locTitle, sub: locSub } = locationLines(loc)
@@ -142,10 +144,10 @@ export default function DetailSheet({
         ) : (
         <div className={`mt-4 overflow-hidden ${CARD}`}>
           <div className="flex items-center justify-between gap-3 bg-black/[0.045] px-4 py-3 dark:bg-white/[0.05]">
-            <span className="min-w-0 truncate text-[16px] font-medium">{isRecording ? 'Screen Recording' : device || (item.kind === 'live' ? 'Live Photo' : isVideo ? 'Video' : /截图|screenshot/i.test(item.category ?? '') ? 'Screenshot' : 'Photo')}</span>
+            <span className="min-w-0 truncate text-[16px] font-medium">{isRecording ? 'Screen Recording' : device || (item.kind === 'live' ? 'Live Photo' : isVideo ? 'Video' : isShot ? 'Screenshot' : 'Photo')}</span>
             <span className="flex shrink-0 items-center gap-2.5">
               {badge && <span className="rounded bg-neutral-400/70 px-2 py-px text-[12px] font-semibold tracking-wide text-white dark:bg-neutral-500/70">{badge}</span>}
-              {item.kind === 'live' ? <LivePhotoIcon size={22} className={GRAY} /> : isRecording ? <ScreenRecordingIcon size={22} className={GRAY} /> : isVideo ? <VideoIcon size={22} className={GRAY} /> : null}
+              {item.kind === 'live' ? <LivePhotoIcon size={22} className={GRAY} /> : isRecording ? <ScreenRecordingIcon size={22} className={GRAY} /> : isVideo ? <VideoIcon size={22} className={GRAY} /> : isShot ? <ScreenshotIcon size={22} className={GRAY} /> : null}
             </span>
           </div>
           {(lensLine || line2 || isRecording) && (

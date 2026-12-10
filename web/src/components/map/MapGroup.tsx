@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
 import type { Item, MapItem } from '../../api/types'
 import { api } from '../../api/client'
+import { localTimeline } from '../../lib/photoStore'
 import { broadcastItems } from '../../lib/itemEvents'
 import { flagChanges } from '../../lib/flags'
 import Header from '../common/Header'
@@ -119,17 +120,16 @@ export default function MapGroup({
   const { root: trRoot, cover: trCover, veil: trVeil, exit, moving } = useAlbumTransition({ albumId: tile, from, returnTo, onBack: onClose, blocked: () => blocked.current })
   const [cover] = useState(() => (initial.find((i) => `mapgroup:${i.id}` === tile) ?? initial[0])?.thumb)
 
-  // 搜索:回车后问后端
+  // 搜索:回车后在本地照片库里找
   useEffect(() => {
     if (!q) return
-    const ctl = new AbortController()
-    api
-      .map(q, ctl.signal)
-      .then((r) => setFound({ q, ids: new Set(r.items.map((x) => x.id)), err: null }))
-      .catch((e) => {
-        if (!ctl.signal.aborted) setFound({ q, ids: null, err: errText(e) })
-      })
-    return () => ctl.abort()
+    let live = true
+    localTimeline({ kind: 'photos', query: { q } })
+      .then((t) => live && setFound({ q, ids: new Set(t.all().map((x) => x.id)), err: null }))
+      .catch((e) => live && setFound({ q, ids: null, err: errText(e) }))
+    return () => {
+      live = false
+    }
   }, [q])
 
   // 网格里显示的:筛选、搜索之后,按排序方向排好(传进来的是从新到旧)

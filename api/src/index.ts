@@ -1,6 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import exifr from 'exifr'
 import { stageZip, ZipLimitError, ZipFormatError, ZipCorruptError } from './zip'
 import { authRoutes, requireAuth, type AuthEnv } from './auth'
@@ -20,7 +20,6 @@ import {
   CATEGORY_DEFS,
   DOC_CATEGORY,
   DOC_KIND_DEFS,
-  DOC_KINDS,
   SCREENSHOT_CATEGORY,
   SCREEN_RECORDING_CATEGORY,
   parseKey,
@@ -56,9 +55,6 @@ import {
   buildPhotoMeta,
   buildVideoMeta,
   type PhotoMeta,
-  parseSearch,
-  makeCursor,
-  parseCursor,
   normalizeTag,
   normalizeLocation,
   parseLocation,
@@ -159,195 +155,97 @@ function readIds(body: any): string[] | null {
   return [...new Set<string>(ids)]
 }
 
-// 照片列表,主页、收藏页、归档页共用。view=home|favorite|archived;q=搜索(日期、标签前缀、大类前缀或地点前缀);tag=按标签精确筛选;category=按大类精确筛选(含"截图");country、province、place=按地点精确筛选;noLocation=1 只看没有地点的;favorite=1 只看收藏的(可以和 view=archived 一起用);archived=1 让主页的结果也包含已归档的照片(默认任何筛选和搜索都不含归档);types=photo,live,video,screenshot 逗号分隔取并集(photo 不含实况,live 是实况,screenshot 即大类"截图",不传不限类型);hideScreenshots=1 排除截图;notInAlbum=1 只看不属于任何手动创建的相册集的照片(自动生成的相册集不算;和其他条件取交集);order=asc 按拍摄时间从旧到新(默认从新到旧);cursor=翻页游标;limit=每页数量。总数不在这里返回,见 /api/photos/total
-type PhotoFilter = { where: string[]; args: (string | number)[]; arg: (v: string | number) => string; asc: boolean; added: AddedOrder | null }
-
-/** order=added(Sort by Added):按加入的先后,最近加入的在前。sort = ORDER BY 用的表达式,key = 比较先后用的(没有记录的当 -1,排在最后)。
- *  相册:照片加进相册的先后(album_assets 的 rowid,插入时自增);Favorites / Archive:收藏 / 归档的时间(assets.flagged_at,见 0022,之前收藏 / 归档的没有记录,排在最后、按拍摄时间) */
-type AddedOrder = { sort: string; key: string }
-const ADDED_FLAGGED: AddedOrder = { sort: 'flagged_at', key: 'COALESCE(flagged_at, -1)' }
-const ADDED_ALBUM: AddedOrder = { sort: '(SELECT rowid FROM album_assets WHERE album_id = ?1 AND asset_id = assets.id)', key: '(SELECT rowid FROM album_assets WHERE album_id = ?1 AND asset_id = assets.id)' }
-/** Recently Viewed:按最近一次查看的时间排,最近看的在前(见 0025) */
-/** Recently Viewed:最近看过的前 1000 张(asset_usage.viewed_at 从新到旧,走 idx_asset_usage_viewed) */
-const RECENT_VIEWED = '(SELECT asset_id FROM asset_usage WHERE viewed_at IS NOT NULL ORDER BY viewed_at DESC LIMIT 1000)'
-const ADDED_VIEWED: AddedOrder = { sort: '(SELECT viewed_at FROM asset_usage WHERE asset_id = assets.id)', key: 'COALESCE((SELECT viewed_at FROM asset_usage WHERE asset_id = assets.id), -1)' }
-/** 精选网格:最近 30 天加进队列的(没被移除的),按加入队列的先后排,新加的在前。张数随每天加的多少变,不写死 */
-const FEATURED_SHOWN = `(SELECT asset_id FROM featured WHERE removed = 0 AND added_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - ${F.SHOW_DAYS * 86_400_000})`
-const ADDED_FEATURED: AddedOrder = { sort: '(SELECT added_at FROM featured WHERE asset_id = assets.id)', key: 'COALESCE((SELECT added_at FROM featured WHERE asset_id = assets.id), -1)' }
 const DAY_START_MS = 4 * 3_600_000
-/** 按加入先后排的时间线没有月份:整条时间线是一个桶,月份写成这个 */
-const ADDED_BUCKET = 'added'
 
-type QueryCtx = { req: { query: (key: string) => string | undefined } }
-
-// 按类型筛选:types=photo,live,video,screenshot 取并集(photo 不含实况,screenshot 即大类"截图");hideScreenshots=1 排除截图。
-// /api/photos 和 /api/albums/photos 共用
-function addTypeFilters(c: QueryCtx, where: string[], arg: (v: string | number) => string) {
-  const types = (c.req.query('types') ?? '').split(',').filter((t) => ['photo', 'live', 'video', 'screenshot'].includes(t))
-  if (types.length) {
-    const parts: string[] = []
-    if (types.includes('photo')) parts.push(`kind = 'photo'`)
-    if (types.includes('live')) parts.push(`kind = 'live'`)
-    if (types.includes('video')) parts.push(`kind = 'video'`)
-    if (types.includes('screenshot')) parts.push(`category = ${arg(SCREENSHOT_CATEGORY)}`)
-    where.push(`(${parts.join(' OR ')})`)
-  }
-  if (c.req.query('hideScreenshots') === '1') where.push(`(category IS NULL OR category != ${arg(SCREENSHOT_CATEGORY)})`)
-}
-
-// 搜索框的 q:日期(按拍摄时间的范围)、或标签 / 大类 / 国家 / 省 / 地点的前缀匹配。/api/photos 和 /api/albums/photos 共用
-function addSearchFilter(c: QueryCtx, where: string[], arg: (v: string | number) => string) {
-  const q = c.req.query('q')
-  const search = q ? parseSearch(q) : null
-  if (search?.kind === 'date') where.push(`taken_at >= ${arg(search.from)} AND taken_at < ${arg(search.to)}`)
-  if (search?.kind === 'tag') {
-    // 前缀搜索:标签、大类、国家、省、地点各走一个索引范围查询,再 UNION。
-    // 写成一个 OR(关联子查询 + json_extract)时 SQLite 用不了索引,每次全表扫描。
-    // COLLATE NOCASE 保持不区分大小写,和原来的 LIKE 一致;对应的索引见 0009
-    const lo = arg(search.prefix)
-    const hi = arg(search.prefix + '\u{10FFFF}')
-    const range = (expr: string) => `${expr} COLLATE NOCASE >= ${lo} AND ${expr} COLLATE NOCASE < ${hi}`
-    const branches = [
-      `SELECT asset_id FROM asset_tags WHERE ${range('tag')}`,
-      `SELECT id FROM assets WHERE ${range('category')}`,
-      ...['country', 'province', 'place', 'district', 'area', 'name'].map((f) => `SELECT id FROM assets WHERE ${range(`json_extract(location, '$.${f}')`)}`),
-    ]
-    // D1 一个复合 SELECT 最多 5 段(UNION 第 6 段起报 too many terms),每 5 段一组,组之间用 OR
-    const groups: string[] = []
-    for (let i = 0; i < branches.length; i += 5) groups.push(`assets.id IN (${branches.slice(i, i + 5).join(' UNION ')})`)
-    where.push(groups.length > 1 ? `(${groups.join(' OR ')})` : groups[0])
-  }
-}
-
-// /api/photos 和 /api/photos/total 共用的筛选条件(不含翻页游标)。调用前要先校验过 view
-function photoFilter(c: { req: { query: (key: string) => string | undefined } }): PhotoFilter {
-  const view = c.req.query('view') ?? 'home'
-  const where: string[] = []
-  if (view === 'archived') where.push('archived = 1')
-  else if (view === 'favorite' || c.req.query('archived') !== '1') where.push('archived = 0') // 归档的照片默认不出现在任何结果里,只有 view=archived 或 archived=1 才会
-  // favorite=1:只看收藏的,可以和 view=archived 一起用(收藏了又归档了的;Pinned 里的 Favorites / Archive 两项都勾上)
-  if (view === 'favorite' || c.req.query('favorite') === '1') where.push('favorite = 1')
-  const args: (string | number)[] = []
-  const arg = (v: string | number) => `?${args.push(v)}`
-  const tagExists = (cond: string) =>
-    `EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = assets.id AND ${cond})`
-  addSearchFilter(c, where, arg)
-  for (const field of ['country', 'province', 'place']) {
-    const v = c.req.query(field)
-    if (v) where.push(`json_extract(location, '$.${field}') = ${arg(v)}`)
-  }
-  if (c.req.query('noLocation') === '1') where.push(`(location IS NULL OR location = '{}')`)
-  const tag = normalizeTag(c.req.query('tag'))
-  if (tag) where.push(tagExists(`at.tag = ${arg(tag)}`))
-  // category=大类名精确筛选,截图的大类名就是"截图"
-  const category = c.req.query('category')
-  if (category) where.push(`category = ${arg(category)}`)
-  // docKind=文档子类;selfie=1 前置摄像头拍的(见 0024);recent=1 最近查看过的(只按查看时间排,不分月)
-  const docKind = c.req.query('docKind')
-  if (docKind) where.push(`id IN (SELECT asset_id FROM asset_doc_kinds WHERE kind = ${arg(DOC_KINDS.includes(docKind) ? docKind : '-')})`)
-  if (c.req.query('selfie') === '1') where.push('selfie = 1')
-  const recent = c.req.query('recent') === '1'
-  if (recent) where.push(`id IN ${RECENT_VIEWED}`)
-  // featured=1 精选队列里最新的 60 张(按加入先后排);day=逻辑日编号,这一天拍的(凌晨 4 点到次日 4 点,Recent Days 点进去)
-  const featured = c.req.query('featured') === '1'
-  if (featured) where.push(`id IN ${FEATURED_SHOWN}`)
-  const day = Number(c.req.query('day'))
-  // dayTo=到哪一天(含),和 day 一起用 = 一段日期(Trips 点进去);noDocs=1 不要截图 / 文档 / 录屏
-  const dayTo = Number(c.req.query('dayTo'))
-  const lastDay = c.req.query('dayTo') && Number.isInteger(dayTo) && dayTo >= day ? dayTo : day
-  if (c.req.query('day') && Number.isInteger(day)) where.push(`taken_at >= ${arg(day * DAY_MS + DAY_START_MS)} AND taken_at < ${arg((lastDay + 1) * DAY_MS + DAY_START_MS)}`)
-  // trip=旅行 id:去掉从这次旅行里移出的照片(日期范围还是用 day / dayTo)
-  const trip = c.req.query('trip')
-  if (trip) where.push(`id NOT IN (SELECT value FROM json_each(COALESCE((SELECT excluded FROM trips WHERE id = ${arg(trip)}), '[]')))`)
-  // person=人物 id:有他的脸的照片
-  const person = Number(c.req.query('person'))
-  const byPerson = !!c.req.query('person') && Number.isInteger(person)
-  if (byPerson) where.push(`id IN (SELECT asset_id FROM faces WHERE person_id = ${arg(person)})`)
-  // memory=回忆 id:回忆选的照片,去掉从回忆里移出的
-  const memory = c.req.query('memory')
-  if (memory) where.push(`id IN (SELECT value FROM json_each(COALESCE((SELECT asset_ids FROM memories WHERE id = ${arg(memory)}), '[]'))) AND id NOT IN (SELECT value FROM json_each(COALESCE((SELECT excluded FROM memories WHERE id = ${arg(memory)}), '[]')))`)
-  if (c.req.query('noDocs') === '1') where.push(`(category IS NULL OR category NOT IN (${EXCLUDED.map((x) => arg(x)).join(', ')}))`)
-  // 文档子类、最近查看、精选、某个人的照片都是小集合:archived 前加 +,让 SQLite 从这几十几百张出发逐张查,不沿 archived 索引扫全库再过滤
-  if (docKind || recent || featured || byPerson || memory) for (let i = 0; i < where.length; i++) where[i] = where[i].replace(/^archived = /, '+archived = ')
-  addTypeFilters(c, where, arg)
-  // notInAlbum=1:只看不在任何相册集里的照片,和上面所有条件用 AND 取交集。靠 idx_album_assets_asset(0010)按 asset_id 查
-  if (c.req.query('notInAlbum') === '1') {
-    where.push('NOT EXISTS (SELECT 1 FROM album_assets aa WHERE aa.asset_id = assets.id)')
-  }
-  return { where, args, arg, asc: c.req.query('order') === 'asc', added: recent ? ADDED_VIEWED : featured ? ADDED_FEATURED : c.req.query('order') === 'added' ? ADDED_FLAGGED : null }
-}
-
-const VIEWS = ['home', 'favorite', 'archived']
-const whereSql = (where: string[]) => (where.length ? `WHERE ${where.join(' AND ')}` : '')
-
-// 一次取到某个位置:不带 cursor 的第一页,可以带 until(照片 id)或 untilTime(毫秒时间),返回从最前面一直到那个位置、再多一页的全部,
-// 最多 UNTIL_MAX_ROWS 张(超过就只返回这么多,之后照常用 nextCursor 往后翻)。用在「Show in All Photos」和「滚在中间时改筛选,接着看原来的位置」,
-// 省得为了找到那个位置一页页请求。后面的翻页(带 cursor)和 /api/photos/total 都不看这两个参数
-const UNTIL_MAX_ROWS = 3000
-
-app.get('/api/photos', async (c) => {
-  if (!VIEWS.includes(c.req.query('view') ?? 'home')) return c.json({ success: false, error: 'view 不合法' }, 400)
-  const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || CONFIG.PAGE_SIZE_DEFAULT, 1), CONFIG.PAGE_SIZE_MAX)
-  const { where, args, arg, asc } = photoFilter(c)
-  const cursorRaw = c.req.query('cursor')
-  const cursor = parseCursor(cursorRaw)
-  if (cursorRaw && !cursor) return c.json({ success: false, error: 'cursor 不合法' }, 400)
-  if (cursor) {
-    // 多写一个 taken_at 的范围条件(和 OR 等价),让索引能直接定位到游标位置,不用从头扫
-    const t = arg(cursor.takenAt)
-    const i = arg(cursor.id)
-    where.push(asc ? `taken_at >= ${t} AND (taken_at > ${t} OR id > ${i})` : `taken_at <= ${t} AND (taken_at < ${t} OR id > ${i})`)
-  }
+// ---------------------------------------------------------------------------
+// 本地照片库的同步(前端 lib/photoStore,见 migrations/0057):前端存着所有照片的资料,瀑布流都在本地筛选、排序。
+// GET /api/sync?rev=R&id=I&del=D:返回 (rev, id) 排在 (R, I) 后面的照片(按 (rev, id) 从小到大,一次最多 SYNC_PAGE 张),
+// 和序号 > D 的删除记录。第一次同步传 rev=-1。more = 还有没取完的照片(接着用最后一张的 rev、id 再取)。
+// 每张照片除了列表条目的字段,还带 flaggedAt(收藏 / 归档的时间,Sort by Added 用)、selfie、docKinds(文档子类)、
+// albums(所在相册 → 加进去的先后,相册里 Sort by Added 用)、people(照片上有哪几个人)、featuredAt(进精选的时间,移除了为 null)、
+// tags(标签,搜索用)、viewedAt(最后查看的时间,Recently Viewed)、geo([纬度, 经度],地图;没有为 null)。
+// g = 前端存着的旅行 / 回忆的版本(sync_groups.seq,见 migrations/0058),和现在的不一样就整份带上 groups:
+// trips = 旅行 id → 移出的照片(没移出过的不在里面);memories = 回忆 id → [选的照片, 移出的照片]
+// ---------------------------------------------------------------------------
+const SYNC_PAGE = 1500
+app.get('/api/sync', async (c) => {
+  const rev = Number(c.req.query('rev') ?? -1)
+  const id = c.req.query('id') ?? ''
+  const del = Number(c.req.query('del') ?? 0)
+  const g = Number(c.req.query('g') ?? 0)
+  if (!Number.isInteger(rev) || !Number.isInteger(del) || !Number.isInteger(g)) return c.json({ success: false, error: '参数不合法' }, 400)
+  const db = c.env.photogallery_d1
   try {
-    const db = c.env.photogallery_d1
-    let rows = limit // 这一页实际取多少张
-    const untilId = cursor ? undefined : c.req.query('until')
-    const untilTimeRaw = cursor ? undefined : c.req.query('untilTime')
-    const untilTime = untilTimeRaw === undefined ? NaN : Number(untilTimeRaw)
-    if (untilId || Number.isFinite(untilTime)) {
-      // 先数出"最前面到那个位置"一共多少张(只用筛选条件),再一次取够。照片 id 不在当前筛选结果里就当没传
-      let cond: string | null = null
-      const extra: (string | number)[] = []
-      const n0 = args.length
-      if (untilId) {
-        const hit = await db.prepare(`SELECT taken_at FROM assets ${whereSql([...where, `id = ?${n0 + 1}`])} LIMIT 1`).bind(...args, untilId).first<{ taken_at: number }>()
-        if (hit) {
-          extra.push(hit.taken_at, untilId)
-          cond = asc ? `(taken_at < ?${n0 + 1} OR (taken_at = ?${n0 + 1} AND id <= ?${n0 + 2}))` : `(taken_at > ?${n0 + 1} OR (taken_at = ?${n0 + 1} AND id <= ?${n0 + 2}))`
-        }
-      } else {
-        extra.push(untilTime)
-        cond = asc ? `taken_at <= ?${n0 + 1}` : `taken_at >= ?${n0 + 1}`
-      }
-      if (cond) {
-        const row = await db.prepare(`SELECT COUNT(*) AS n FROM assets ${whereSql([...where, cond])}`).bind(...args, ...extra).first<{ n: number }>()
-        rows = Math.min((row?.n ?? 0) + limit, UNTIL_MAX_ROWS)
+    const [rows, gone, seq, gseq] = await db.batch([
+      db
+        .prepare(
+          `SELECT ${ASSET_COLUMNS}, rev, flagged_at, selfie,
+            (SELECT json_group_array(kind) FROM asset_doc_kinds WHERE asset_id = assets.id) AS doc_kinds,
+            (SELECT json_group_object(album_id, rowid) FROM album_assets WHERE asset_id = assets.id) AS albums,
+            (SELECT json_group_array(DISTINCT person_id) FROM faces WHERE asset_id = assets.id AND person_id IS NOT NULL) AS people,
+            (SELECT added_at FROM featured WHERE asset_id = assets.id AND removed = 0) AS featured_at,
+            (SELECT json_group_array(tag) FROM asset_tags WHERE asset_id = assets.id AND tag != '') AS tags,
+            (SELECT viewed_at FROM asset_usage WHERE asset_id = assets.id) AS viewed_at,
+            geo_lat, geo_lon
+          FROM assets INDEXED BY idx_assets_rev WHERE rev > ?1 OR (rev = ?1 AND id > ?2) ORDER BY rev, id LIMIT ?3`,
+        )
+        .bind(rev, id, SYNC_PAGE + 1),
+      db.prepare('SELECT id, seq FROM sync_deleted WHERE seq > ?1 ORDER BY seq LIMIT 5000').bind(del),
+      db.prepare('SELECT seq FROM sync_seq WHERE id = 1'),
+      db.prepare('SELECT seq FROM sync_groups WHERE id = 1'),
+    ])
+    type SyncRow = AssetRow & { rev: number; flagged_at: number | null; selfie: number; doc_kinds: string | null; albums: string | null; people: string | null; featured_at: number | null; tags: string | null; viewed_at: number | null; geo_lat: number | null; geo_lon: number | null }
+    const list = rows.results as SyncRow[]
+    const page = list.slice(0, SYNC_PAGE)
+    const json = <T>(text: string | null, empty: T): T => {
+      try {
+        return text ? (JSON.parse(text) as T) : empty
+      } catch {
+        return empty
       }
     }
-    const { results } = await db
-      .prepare(`SELECT ${ASSET_COLUMNS} FROM assets ${whereSql(where)} ORDER BY taken_at ${asc ? 'ASC' : 'DESC'}, id ASC LIMIT ${arg(rows + 1)}`)
-      .bind(...args)
-      .all<AssetRow>()
-    const page = results.slice(0, rows)
-    const last = page[page.length - 1]
-    return c.json({ success: true, items: page.map(toItem), nextCursor: results.length > rows && last ? makeCursor(last.taken_at, last.id) : null })
+    const items = page.map((r) => ({
+      ...toItem(r),
+      rev: r.rev,
+      flaggedAt: r.flagged_at,
+      selfie: r.selfie === 1,
+      docKinds: json<string[]>(r.doc_kinds, []),
+      albums: json<Record<string, number>>(r.albums, {}),
+      people: json<number[]>(r.people, []),
+      featuredAt: r.featured_at,
+      tags: json<string[]>(r.tags, []),
+      viewedAt: r.viewed_at,
+      geo: r.geo_lat != null && r.geo_lon != null ? [r.geo_lat, r.geo_lon] : null,
+    }))
+    const deleted = gone.results as { id: string; seq: number }[]
+    const gNow = (gseq.results[0] as { seq: number } | undefined)?.seq ?? 0
+    let groups: { trips: Record<string, string[]>; memories: Record<string, [string[], string[]]> } | undefined
+    if (gNow !== g) {
+      const [trips, mems] = await db.batch([
+        db.prepare(`SELECT id, excluded FROM trips WHERE excluded != '[]'`),
+        db.prepare('SELECT id, asset_ids, excluded FROM memories'),
+      ])
+      groups = {
+        trips: Object.fromEntries((trips.results as { id: string; excluded: string }[]).map((t) => [t.id, json<string[]>(t.excluded, [])])),
+        memories: Object.fromEntries((mems.results as { id: string; asset_ids: string; excluded: string }[]).map((m) => [m.id, [json<string[]>(m.asset_ids, []), json<string[]>(m.excluded, [])]])),
+      }
+    }
+    c.header('Cache-Control', 'no-store')
+    return c.json({
+      success: true,
+      items,
+      more: list.length > SYNC_PAGE,
+      deleted: deleted.map((d) => d.id),
+      del: deleted.length ? deleted[deleted.length - 1].seq : del,
+      seq: (seq.results[0] as { seq: number } | undefined)?.seq ?? 0,
+      g: gNow,
+      ...(groups ? { groups } : {}),
+    })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
 })
 
-// 当前筛选条件下的照片总数,参数和 /api/photos 相同(order、cursor、limit 无关)。COUNT 要逐行数,是最贵的查询,所以单独成接口:排序、翻页都不用重数,浏览器再缓存 1 分钟
-app.get('/api/photos/total', async (c) => {
-  if (!VIEWS.includes(c.req.query('view') ?? 'home')) return c.json({ success: false, error: 'view 不合法' }, 400)
-  const { where, args } = photoFilter(c)
-  try {
-    const row = await c.env.photogallery_d1.prepare(`SELECT COUNT(*) AS n FROM assets ${whereSql(where)}`).bind(...args).first<{ n: number }>()
-    c.header('Cache-Control', 'private, max-age=60')
-    return c.json({ success: true, total: row?.n ?? 0 })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 // 单张照片的详情:基本信息 + 说明(caption)+ 标签列表 + 拍摄信息(设备、镜头、光圈快门、经纬度等,没读取过为 null)+ 地点(没有为 null)+ 所在的相册集(含自动生成的,按创建时间从新到旧)。照片还在入库中时返回 404
 /** 照片详情里的人脸(查看器详情栏左下角的头像):这张照片的脸和它们归属的人 */
@@ -2673,33 +2571,6 @@ app.post('/api/assets/archive', (c) => setFlag(c, 'archived'))
 // 标签
 // ---------------------------------------------------------------------------
 
-// 全部标签和各自的照片数,用于标签筛选和搜索建议。默认不统计已归档的照片(和筛选结果一致),archived=1 才统计。可选 category=大类名,只列这个大类下的标签
-app.get('/api/tags', async (c) => {
-  try {
-    const where: string[] = ["at.tag != ''"] // 空字符串是"已处理、没有标签"的占位
-    const args: string[] = []
-    if (c.req.query('archived') !== '1') where.push('a.archived = 0')
-    const category = c.req.query('category')
-    if (category) where.push(`a.category = ?${args.push(category)}`)
-    const db = c.env.photogallery_d1
-    const col = c.req.query('archived') === '1' ? 'total' : 'active'
-    // 没按大类筛选时直接读 tag_counts(由触发器随 asset_tags 和 assets.archived 的变化自动维护),只给前 200 个(12.1 第 4 条);
-    // ?prefix= 给以它开头的(走主键,最多 50 个,搜索联想补上不在前 200 里的);按大类筛选要看每张照片的大类,仍然现算
-    const prefix = c.req.query('prefix')?.trim()
-    const stmt = category
-      ? db.prepare(`SELECT at.tag AS name, COUNT(*) AS count FROM asset_tags at JOIN assets a ON a.id = at.asset_id WHERE ${where.join(' AND ')} GROUP BY at.tag ORDER BY count DESC, at.tag`).bind(...args)
-      : prefix
-        ? db.prepare(`SELECT tag AS name, ${col} AS count FROM tag_counts WHERE tag >= ?1 AND tag < ?1 || char(1114111) AND ${col} > 0 LIMIT 50`).bind(prefix)
-        : col === 'active'
-          ? db.prepare('SELECT tag AS name, active AS count FROM tag_counts INDEXED BY idx_tag_counts_active WHERE active > 0 ORDER BY active DESC LIMIT 200')
-          : db.prepare(`SELECT tag AS name, total AS count FROM tag_counts WHERE total > 0 ORDER BY total DESC, tag`)
-    const { results } = await stmt.all<{ name: string; count: number }>()
-    c.header('Cache-Control', 'private, max-age=300') // 标签只在打标签、手动编辑时才变,浏览器缓存 5 分钟,省掉每次打开搜索页的全表统计
-    return c.json({ success: true, tags: results })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 // 全部大类(含"截图""录屏")和各自的照片数,按固定顺序;pending 是有空缺、在等 AI 处理的照片数(没有大类,或一个标签都没有)。默认不统计已归档的照片,archived=1 才统计
 app.get('/api/categories', async (c) => {
@@ -2796,58 +2667,8 @@ async function queuePendingTags(env: Bindings, limit: number, fromCron = false):
 // 地点
 // ---------------------------------------------------------------------------
 
-// 全部地点和各自的照片数,用于按地点浏览。默认不统计已归档的照片(和筛选结果一致),archived=1 才统计。每项是国家、省、地点的一种组合,没有的字段为 null
-app.get('/api/places', async (c) => {
-  try {
-    const { results } = await c.env.photogallery_d1
-      .prepare(
-        `SELECT json_extract(location, '$.country') AS country, json_extract(location, '$.province') AS province, json_extract(location, '$.place') AS place, COUNT(*) AS count
-         FROM assets WHERE location IS NOT NULL AND location != '{}' ${c.req.query('archived') === '1' ? '' : 'AND archived = 0'}
-         GROUP BY country, province, place ORDER BY count DESC, country, province, place`,
-      )
-      .all<{ country: string | null; province: string | null; place: string | null; count: number }>()
-    c.header('Cache-Control', 'private, max-age=300') // 地点只在解析或手动设置时才变;每次要扫全表
-    return c.json({ success: true, places: results })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
-// 地图:所有有坐标的照片(手动选的地点优先,否则拍摄时的 GPS;见 0019),从新到旧。默认不含已归档的,archived=1 才含。
-// 指定走 idx_assets_geo,只读有坐标的这几百行(不指定的话查询规划器会挑 (archived, …) 索引,扫全部照片)。
-// q:和 /api/photos 一样的搜索(地图上一组照片里的搜索用),标签 / 地点前缀各走自己的索引,再和有坐标的这几百行取交集
-app.get('/api/map', async (c) => {
-  try {
-    const args: (string | number)[] = []
-    const where = ['geo_lat IS NOT NULL']
-    if (c.req.query('archived') !== '1') where.push('archived = 0')
-    addSearchFilter(c, where, (v) => `?${args.push(v)}`)
-    const { results } = await c.env.photogallery_d1
-      .prepare(`SELECT ${ASSET_COLUMNS}, geo_lat, geo_lon FROM assets INDEXED BY idx_assets_geo ${whereSql(where)} ORDER BY taken_at DESC`)
-      .bind(...args)
-      .all<AssetRow & { geo_lat: number; geo_lon: number }>()
-    return c.json({ success: true, items: results.filter((r) => r.geo_lon !== null).map((r) => ({ ...toItem(r), lat: r.geo_lat, lon: r.geo_lon })) })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
-// 拍摄时间离 at(毫秒)最近的一张有坐标的照片的位置,给搜索地名时当参考点(同名的地方先列离这里近的)。没有 at 就用最近拍的一张。
-// 前后各取一行,走 idx_assets_geo
-app.get('/api/geo/near', async (c) => {
-  try {
-    const at = Number(c.req.query('at')) || Date.now()
-    const db = c.env.photogallery_d1
-    const pick = (op: string, dir: string) => db.prepare(`SELECT taken_at, geo_lat AS lat, geo_lon AS lon FROM assets WHERE geo_lat IS NOT NULL AND taken_at ${op} ?1 ORDER BY taken_at ${dir} LIMIT 1`).bind(at)
-    const [before, after] = await db.batch<{ taken_at: number; lat: number; lon: number }>([pick('<=', 'DESC'), pick('>', 'ASC')])
-    const rows = [before.results[0], after.results[0]].filter((r) => r && r.lon !== null)
-    rows.sort((a, b) => Math.abs(a.taken_at - at) - Math.abs(b.taken_at - at))
-    const best = rows[0]
-    return c.json({ success: true, near: best ? { lat: best.lat, lon: best.lon, takenAt: best.taken_at } : null })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 // 地名搜索(改地点时边输入边提示),转发给 Photon:网页直连 photon.komoot.io 在国内手机网络上可能连不上,经 Worker 转一道。
 // q=地名;lat / lon=参考点(同名的先列离这里近的)。原样返回 Photon 的 GeoJSON,同样的请求在边缘缓存一天
@@ -3103,7 +2924,7 @@ async function albumExists(db: D1Database, albumId: string): Promise<boolean> {
   return !!(await db.prepare('SELECT 1 FROM albums WHERE id = ?1').bind(albumId).first())
 }
 
-// 相册集列表(含封面、照片数;照片数和瀑布流一样不含已归档的),另附「收藏」「归档」两个固定入口的照片数。
+// 相册集列表(张数和默认封面由前端在本地照片库里算,这里只给自己选过的封面)。
 // sort=modified(默认)按最后修改时间从新到旧;sort=name 按名字(不区分大小写)从 A 到 Z
 const ALBUM_SORTS = ['modified', 'name']
 app.get('/api/albums', async (c) => {
@@ -3112,26 +2933,21 @@ app.get('/api/albums', async (c) => {
   const orderBy = sort === 'name' ? 'al.name COLLATE NOCASE ASC, al.created_at DESC, al.id' : 'al.updated_at DESC, al.created_at DESC, al.id'
   try {
     const db = c.env.photogallery_d1
-    const [albumRes, countRes] = await db.batch([
-      db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at,
-          (SELECT COALESCE(SUM(n), 0) FROM album_month_counts WHERE album_id = al.id AND archived = 0) AS count,
-          COALESCE((SELECT id FROM assets WHERE id = al.cover_asset_id),
-            (SELECT asset_id FROM album_assets WHERE album_id = al.id ORDER BY rowid LIMIT 1)) AS cover_id
+    const [albumRes] = await db.batch([
+      db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at, (SELECT id FROM assets WHERE id = al.cover_asset_id) AS own
         FROM albums al ORDER BY ${orderBy}`),
-      db.prepare(`SELECT COALESCE(SUM(CASE WHEN archived = 0 AND favorite = 1 THEN n ELSE 0 END), 0) AS favorite, COALESCE(SUM(CASE WHEN archived = 1 THEN n ELSE 0 END), 0) AS archived FROM month_counts`),
     ])
-    const albums = albumRes.results as { id: string; name: string; created_at: number; updated_at: number; count: number; cover_id: string | null }[]
-    const counts = (countRes.results as { favorite: number; archived: number }[])[0] ?? { favorite: 0, archived: 0 }
+    const albums = albumRes.results as { id: string; name: string; created_at: number; updated_at: number; own: string | null }[]
     return c.json({
       success: true,
-      counts,
       albums: albums.map((r) => ({
         id: r.id,
         name: r.name,
-        count: r.count,
+        count: 0,
         createdAt: r.created_at,
         updatedAt: r.updated_at,
-        cover: coverOf(r.cover_id),
+        cover: coverOf(r.own),
+        ...(r.own ? { own: true } : {}), // 自己选过的封面;张数和默认封面前端在本地照片库里算
       })),
     })
   } catch (error) {
@@ -3282,59 +3098,25 @@ const PIN_WHERE: Record<string, { sql: string; args: (string | number)[] }> = {
   illustrations: { sql: `+archived = 0 AND id IN (SELECT asset_id FROM asset_doc_kinds WHERE kind = 'illustration')`, args: [] },
   qrCodes: { sql: `+archived = 0 AND id IN (SELECT asset_id FROM asset_doc_kinds WHERE kind = 'qrcode')`, args: [] },
 }
-/** 固定入口 → 封面取哪一张:自己选过封面(pins.cover_id,?1)且这张还符合条件就用它,否则用符合条件的照片里拍摄时间最新的(点进去看到的第一张)。
- *  albums = 所有相册集页,封面是最近修改的相册集的封面;map = 地图页 */
-const PIN_COVER: Record<string, { sql: string; args: (string | number)[] }> = {
-  ...Object.fromEntries(
-    Object.entries(PIN_WHERE).map(([id, w]) => [
-      id,
-      { sql: `SELECT COALESCE((SELECT id FROM assets WHERE id = ?1 AND ${w.sql}), (SELECT id FROM assets WHERE ${w.sql} ORDER BY taken_at DESC, id LIMIT 1)) AS id`, args: w.args },
-    ]),
-  ),
-  albums: {
-    sql: `SELECT COALESCE((SELECT id FROM assets WHERE id = al.cover_asset_id), (SELECT asset_id FROM album_assets WHERE album_id = al.id ORDER BY rowid LIMIT 1)) AS id
-      FROM albums al ORDER BY al.updated_at DESC, al.created_at DESC, al.id LIMIT 1`,
-    args: [],
-  },
-  // mediaTypes / utilities = Collections 的 Media Types / Utilities 列表页:封面是最新的一段视频 / 一张文档
-  mediaTypes: {
-    sql: `SELECT id FROM assets WHERE archived = 0 AND kind = 'video' ORDER BY taken_at DESC LIMIT 1`,
-    args: [],
-  },
-  utilities: {
-    sql: `SELECT id FROM assets WHERE archived = 0 AND category = '${DOC_CATEGORY}' ORDER BY taken_at DESC LIMIT 1`,
-    args: [],
-  },
-  // recentlyViewed = 最近查看,封面是最近看的那张
-  recentlyViewed: {
-    sql: 'SELECT a.id FROM asset_usage u CROSS JOIN assets a ON a.id = u.asset_id WHERE u.viewed_at IS NOT NULL AND a.archived = 0 ORDER BY u.viewed_at DESC LIMIT 1', // CROSS JOIN:沿 idx_asset_usage_viewed 从最近看的出发,不扫 assets
-    args: [],
-  },
-  // map = 地图页,封面是最新一张有位置的照片(走 idx_assets_geo,只读一行)
-  map: {
-    sql: 'SELECT id FROM assets INDEXED BY idx_assets_geo WHERE geo_lat IS NOT NULL AND archived = 0 ORDER BY taken_at DESC LIMIT 1',
-    args: [],
-  },
+/** 封面和张数由前端在本地照片库里算的固定入口(智能集合、Media Types / Utilities 列表页、最近查看、地图、精选),后端只记自己选的封面(pins.cover_id) */
+const PIN_LOCAL = new Set([...Object.keys(PIN_WHERE), 'mediaTypes', 'utilities', 'recentlyViewed', 'map', 'featured'])
+/** 其余固定入口的封面(本地照片库里没有这些资料):albums = 所有相册集页,封面是最近修改的相册集的封面 */
+const PIN_COVER: Record<string, string> = {
+  albums: `SELECT COALESCE((SELECT id FROM assets WHERE id = al.cover_asset_id), (SELECT asset_id FROM album_assets WHERE album_id = al.id ORDER BY rowid LIMIT 1)) AS id
+    FROM albums al ORDER BY al.updated_at DESC, al.created_at DESC, al.id LIMIT 1`,
   // Collections 的几个列表页:People(排第一的人,封面按人脸框裁,见 readPins)、Trips(最近一次旅行)、Memories(最新上架的回忆)、
-  // Featured Photos(最新加进精选的一张)、Recent Days(最近一张参与精选的照片)
-  people: {
-    sql: `SELECT ${FACE_CROP_COLS} FROM people p CROSS JOIN faces f ON f.id = p.cover_face_id CROSS JOIN assets a ON a.id = f.asset_id
+  // Recent Days(最近一张参与精选的照片)
+  people: `SELECT ${FACE_CROP_COLS} FROM people p CROSS JOIN faces f ON f.id = p.cover_face_id CROSS JOIN assets a ON a.id = f.asset_id
       WHERE p.kind = 'person' AND p.visibility != 'hidden' AND p.photo_count > 0 AND (p.is_me = 1 OR p.name IS NOT NULL OR p.visibility = 'favorite')
       ORDER BY p.is_me DESC, p.visibility = 'favorite' DESC, p.rank DESC LIMIT 1`,
-    args: [],
-  },
-  trips: { sql: `SELECT cover_id AS id FROM trips WHERE status = 'trip' AND cover_id IS NOT NULL ORDER BY start_day DESC LIMIT 1`, args: [] },
-  memories: { sql: `SELECT ${MEMORY_SHOWN_COVER} AS id FROM memories m WHERE m.status = 'shown' ORDER BY m.shown_at DESC LIMIT 1`, args: [] },
-  featured: { sql: 'SELECT f.asset_id AS id FROM featured f CROSS JOIN assets a ON a.id = f.asset_id WHERE f.removed = 0 AND +a.archived = 0 ORDER BY f.added_at DESC LIMIT 1', args: [] },
-  recentDays: {
-    sql: 'SELECT a.id FROM assets a CROSS JOIN asset_derived d ON d.asset_id = a.id WHERE a.archived = 0 AND d.eligible = 1 AND d.is_rep = 1 ORDER BY a.taken_at DESC LIMIT 1',
-    args: [],
-  },
+  trips: `SELECT cover_id AS id FROM trips WHERE status = 'trip' AND cover_id IS NOT NULL ORDER BY start_day DESC LIMIT 1`,
+  memories: `SELECT ${MEMORY_SHOWN_COVER} AS id FROM memories m WHERE m.status = 'shown' ORDER BY m.shown_at DESC LIMIT 1`,
+  recentDays: 'SELECT a.id FROM assets a CROSS JOIN asset_derived d ON d.asset_id = a.id WHERE a.archived = 0 AND d.eligible = 1 AND d.is_rep = 1 ORDER BY a.taken_at DESC LIMIT 1',
 }
 /** 一个人 / 一次旅行 / 一条回忆 / Recent Days 的某一天也能固定:'person:' + 人物 id、'trip:' + 旅行 id、'memory:' + 回忆 id、'day:' + 逻辑日编号 */
 const PIN_ITEMS = ['person:', 'trip:', 'memory:', 'day:']
 const pinIdOk = (x: unknown) =>
-  typeof x === 'string' && (!!PIN_COVER[x] || [PIN_ALBUM, ...PIN_ITEMS].some((k) => x.startsWith(k) && x.length > k.length))
+  typeof x === 'string' && (PIN_LOCAL.has(x) || !!PIN_COVER[x] || [PIN_ALBUM, ...PIN_ITEMS].some((k) => x.startsWith(k) && x.length > k.length))
 /** 同一个地方去过几次(标题重名,uses = 同名的旅行数):标题后面带上年月,"成都 · 2024年7月" */
 const tripTitle = (title: string | null, uses: number, startDay: number) => {
   if (!title || uses < 2) return title
@@ -3420,25 +3202,6 @@ app.get('/api/collections/highlights', async (c) => {
   }
 })
 
-// Utilities / Media Types 列表页每一项的张数:{ counts: { favorites: 12, selfies: 60, recentlyViewed: 3, map: 900, … } }
-app.get('/api/collections/counts', async (c) => {
-  try {
-    const db = c.env.photogallery_d1
-    // 各项张数由触发器维护(asset_counts,0040,12.1 第 4 条),只读十几行;文档子类的 key 是 'kind:' + 子类
-    const [stored, recent] = await db.batch([
-      db.prepare('SELECT key, n FROM asset_counts'),
-      db.prepare(`SELECT COUNT(*) AS n FROM assets WHERE +archived = 0 AND id IN ${RECENT_VIEWED}`), // 从最近看的 1000 张出发逐张查(+archived:不走 archived 索引扫全库)
-    ])
-    const byKey = new Map((stored.results as { key: string; n: number }[]).map((r) => [r.key, r.n]))
-    const KIND_KEY: Record<string, string> = { receipts: 'kind:receipt', handwriting: 'kind:handwriting', illustrations: 'kind:illustration', qrCodes: 'kind:qrcode' }
-    const counts: Record<string, number> = Object.fromEntries(Object.keys(PIN_WHERE).map((id) => [id, Math.max(0, byKey.get(KIND_KEY[id] ?? id) ?? 0)]))
-    counts.recentlyViewed = (recent.results as { n: number }[])[0]?.n ?? 0
-    counts.map = Math.max(0, byKey.get('map') ?? 0)
-    return c.json({ success: true, counts })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 /** 当前固定的集合,按顺序。固定入口:{ id, cover };相册集:{ id: 'album:…', album: 和 /api/albums 里一样的一项 }(相册集已经不在的跳过);
  *  一个人 / 一次旅行 / 一条回忆:{ id, person | trip | memory: 和 People、Trips、Memories 里一样的一项 }。
@@ -3449,10 +3212,7 @@ async function readPins(db: D1Database) {
   const smart = rows.filter((r) => PIN_COVER[r.id])
   const pinDays = rows.filter((r) => r.id.startsWith('day:')).map((r) => Number(r.id.slice(4))).filter(Number.isInteger)
   const [albumRes, personRes, tripRes, memoryRes, ...rest] = await db.batch([
-    db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at,
-        (SELECT COALESCE(SUM(n), 0) FROM album_month_counts WHERE album_id = al.id AND archived = 0) AS count,
-        COALESCE((SELECT id FROM assets WHERE id = al.cover_asset_id),
-          (SELECT asset_id FROM album_assets WHERE album_id = al.id ORDER BY rowid LIMIT 1)) AS cover_id
+    db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at, (SELECT id FROM assets WHERE id = al.cover_asset_id) AS own
       FROM albums al WHERE al.id IN (SELECT value FROM json_each(?1))`).bind(idsOf(PIN_ALBUM)),
     db.prepare(`SELECT p.id, p.name, p.is_me, p.visibility, p.photo_count AS count, ${FACE_CROP_COLS}
       FROM people p LEFT JOIN faces f ON f.id = p.cover_face_id LEFT JOIN assets a ON a.id = f.asset_id
@@ -3462,7 +3222,7 @@ async function readPins(db: D1Database) {
       FROM trips t WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.status != 'hidden'`).bind(idsOf('trip:')),
     db.prepare(`SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, ${MEMORY_SHOWN_COVER} AS cover
       FROM memories m WHERE m.id IN (SELECT value FROM json_each(?1))`).bind(idsOf('memory:')),
-    ...smart.map((r) => db.prepare(PIN_COVER[r.id].sql).bind(...(PIN_WHERE[r.id] ? [r.cover_id] : []), ...PIN_COVER[r.id].args)),
+    ...smart.map((r) => db.prepare(PIN_COVER[r.id])),
     // 固定的某一天:和 Recent Days 一样的摘要(过了 30 天也照样在)
     ...pinDays.flatMap((d) => {
       const lo = d * DAY_MS + DAY_START_MS
@@ -3480,7 +3240,7 @@ async function readPins(db: D1Database) {
   type PersonRow = { id: number; name: string | null; is_me: number; visibility: string; count: number; asset_id: string | null; x: number; y: number; w: number; h: number; width: number | null; height: number | null }
   type TripRow = { id: string; start_day: number; end_day: number; status: string; title: string | null; photo_count: number; cover_id: string | null; ongoing: number; uses: number }
   type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; cover: string | null }
-  const albums = new Map((albumRes.results as { id: string; name: string; created_at: number; updated_at: number; count: number; cover_id: string | null }[]).map((r) => [r.id, r]))
+  const albums = new Map((albumRes.results as { id: string; name: string; created_at: number; updated_at: number; own: string | null }[]).map((r) => [r.id, r]))
   const people = new Map((personRes.results as PersonRow[]).map((r) => [String(r.id), r]))
   const trips = new Map((tripRes.results as TripRow[]).map((r) => [r.id, r]))
   const memories = new Map((memoryRes.results as MemRow[]).map((r) => [r.id, r]))
@@ -3493,12 +3253,14 @@ async function readPins(db: D1Database) {
     }),
   )
   const pins: ({ id: string } & Record<string, unknown>)[] = []
-  for (const { id } of rows) {
+  for (const { id, cover_id } of rows) {
     const key = id.slice(id.indexOf(':') + 1)
-    if (PIN_COVER[id]) pins.push({ id, cover: covers.get(id) ?? null })
+    // 本地算封面的:own = 自己选的封面(这张还符合条件就用它),cover 留给前端填
+    if (PIN_LOCAL.has(id)) pins.push({ id, cover: null, ...(cover_id ? { own: cover_id } : {}) })
+    else if (PIN_COVER[id]) pins.push({ id, cover: covers.get(id) ?? null })
     else if (id.startsWith(PIN_ALBUM)) {
       const r = albums.get(key)
-      if (r) pins.push({ id, album: { id: r.id, name: r.name, count: r.count, createdAt: r.created_at, updatedAt: r.updated_at, cover: coverOf(r.cover_id) } })
+      if (r) pins.push({ id, album: { id: r.id, name: r.name, count: 0, createdAt: r.created_at, updatedAt: r.updated_at, cover: coverOf(r.own), ...(r.own ? { own: true } : {}) } })
     } else if (id.startsWith('person:')) {
       const r = people.get(key)
       if (r) pins.push({ id, person: { id: r.id, name: r.name, isMe: !!r.is_me, visibility: r.visibility, count: r.count, cover: r.asset_id ? faceCrop(r as Parameters<typeof faceCrop>[0]) : null } })
@@ -3544,23 +3306,6 @@ app.put('/api/collections/layout', async (c) => {
   }
 })
 
-// 几个固定入口(Media Types / Utilities 的各项、地图……)的封面,不管固定没固定:搜索页的 Collections 结果用。
-// ?ids=videos,favorites,map …(最多 20 个,People 不在内);固定过、自己选过封面的用那张,和 Pinned 里一样
-app.get('/api/collections/covers', async (c) => {
-  const ids = [...new Set((c.req.query('ids') ?? '').split(',').filter((id) => PIN_COVER[id] && id !== 'people'))].slice(0, 20)
-  if (!ids.length) return c.json({ success: true, covers: {} })
-  const db = c.env.photogallery_d1
-  try {
-    const { results: own } = await db.prepare('SELECT id, cover_id FROM pins WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(ids)).all<{ id: string; cover_id: string | null }>()
-    const chosen = new Map(own.map((r) => [r.id, r.cover_id]))
-    const res = await db.batch(ids.map((id) => db.prepare(PIN_COVER[id].sql).bind(...(PIN_WHERE[id] ? [chosen.get(id) ?? null] : []), ...PIN_COVER[id].args)))
-    const covers = Object.fromEntries(ids.map((id, i) => [id, coverOf((res[i].results as { id?: string | null }[])[0]?.id ?? null)]))
-    c.header('Cache-Control', 'private, max-age=60')
-    return c.json({ success: true, covers })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
 
 app.get('/api/pins', async (c) => {
   try {
@@ -3620,238 +3365,6 @@ app.put('/api/pins/cover', async (c) => {
   }
 })
 
-// 相册集里的照片列表,翻页方式同 /api/photos。参数:albumId;cursor、limit;
-// view=home(默认,不含已归档的,和瀑布流一样)/ favorite(只看收藏的,不含已归档的)/ archived(只看已归档的);
-// q(搜索框原文:日期、标签 / 大类 / 地点的前缀)、types、hideScreenshots 同 /api/photos;order=asc 按拍摄时间从旧到新(默认从新到旧)。
-// 第一页(不带 cursor)额外返回 total:当前筛选条件下相册里一共多少张
-const ALBUM_VIEWS = ['home', 'favorite', 'archived']
-app.get('/api/albums/photos', async (c) => {
-  const albumId = c.req.query('albumId')
-  if (!albumId) return c.json({ success: false, error: '缺少 albumId' }, 400)
-  const view = c.req.query('view') ?? 'home'
-  if (!ALBUM_VIEWS.includes(view)) return c.json({ success: false, error: 'view 不合法' }, 400)
-  const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || CONFIG.PAGE_SIZE_DEFAULT, 1), CONFIG.PAGE_SIZE_MAX)
-  const cursorRaw = c.req.query('cursor')
-  const cursor = parseCursor(cursorRaw)
-  if (cursorRaw && !cursor) return c.json({ success: false, error: 'cursor 不合法' }, 400)
-  const asc = c.req.query('order') === 'asc'
-  const db = c.env.photogallery_d1
-  let album: { id: string; name: string } | null
-  try {
-    album = await db.prepare('SELECT id, name FROM albums WHERE id = ?1').bind(albumId).first<{ id: string; name: string }>()
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-  if (!album) return c.json({ success: false, error: '相册集不存在' }, 404)
-  const args: (string | number)[] = [albumId]
-  const arg = (v: string | number) => `?${args.push(v)}`
-  const where = ['id IN (SELECT asset_id FROM album_assets WHERE album_id = ?1)']
-  // 和 /api/photos 的 view 一致:home(默认)不含已归档的;favorite = 收藏的(不含已归档的);archived = 只看已归档的
-  // + :别让它按 archived 索引把全部照片扫一遍再挑相册里的,先从 album_assets 取这几张
-  where.push(view === 'archived' ? '+archived = 1' : '+archived = 0')
-  if (view === 'favorite') where.push('favorite = 1')
-  addTypeFilters(c, where, arg)
-  addSearchFilter(c, where, arg)
-  // 总数:只用筛选条件(不含游标和 limit)。绑定的参数个数必须和占位符一致,所以趁游标还没加进去先留一份
-  const totalSql = `SELECT COUNT(*) AS n FROM assets WHERE ${where.join(' AND ')}`
-  const totalArgs = [...args]
-  if (cursor) {
-    const t = arg(cursor.takenAt)
-    const i = arg(cursor.id)
-    where.push(asc ? `taken_at >= ${t} AND (taken_at > ${t} OR id > ${i})` : `taken_at <= ${t} AND (taken_at < ${t} OR id > ${i})`)
-  }
-  try {
-    const listSql = `SELECT ${ASSET_COLUMNS} FROM assets WHERE ${where.join(' AND ')} ORDER BY taken_at ${asc ? 'ASC' : 'DESC'}, id ASC LIMIT ${arg(limit + 1)}`
-    const { results } = await db.prepare(listSql).bind(...args).all<AssetRow>()
-    const page = results.slice(0, limit)
-    const last = page[page.length - 1]
-    const body = { success: true as const, album, items: page.map(toItem), nextCursor: results.length > limit && last ? makeCursor(last.taken_at, last.id) : null }
-    if (cursor) return c.json(body)
-    const row = await db.prepare(totalSql).bind(...totalArgs).first<{ n: number }>()
-    return c.json({ ...body, total: row?.n ?? 0 })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
-// ---------------------------------------------------------------------------
-// 时间线(按位置加载):瀑布流可以从任意位置开始显示,往上往下都按需加载。
-// 先取每个月有多少张(buckets),前端就知道整条时间线有多长、每一张排第几、每个月从第几张开始;
-// 再按"某个月 + 月内第几张"取一段(slice),以及查某张照片在当前条件下排第几(locate)。
-// /api/photos/* 和 /api/albums/photos/* 各一套,筛选参数分别和 /api/photos、/api/albums/photos 相同
-// ---------------------------------------------------------------------------
-
-const MONTH_SQL = `strftime('%Y-%m', taken_at / 1000, 'unixepoch')`
-
-/** 'YYYY-MM' -> 这个月的 [开始, 结束) 毫秒(UTC,和 taken_at 的约定一致);格式不对返回 null */
-function monthRange(m: string | undefined): [number, number] | null {
-  const hit = /^(\d{4})-(\d{2})$/.exec(m ?? '')
-  if (!hit) return null
-  const y = Number(hit[1])
-  const mo = Number(hit[2])
-  if (mo < 1 || mo > 12) return null
-  return [Date.UTC(y, mo - 1, 1), Date.UTC(y, mo, 1)]
-}
-
-/** 相册里照片的筛选条件(和 /api/albums/photos 一致)。参数不对返回 'bad',相册不存在返回 null */
-async function albumFilter(c: QueryCtx & { env: Bindings }): Promise<PhotoFilter | null | 'bad'> {
-  const albumId = c.req.query('albumId')
-  const view = c.req.query('view') ?? 'home'
-  if (!albumId || !ALBUM_VIEWS.includes(view)) return 'bad'
-  const album = await c.env.photogallery_d1.prepare('SELECT id FROM albums WHERE id = ?1').bind(albumId).first()
-  if (!album) return null
-  const args: (string | number)[] = [albumId]
-  const arg = (v: string | number) => `?${args.push(v)}`
-  const where = ['id IN (SELECT asset_id FROM album_assets WHERE album_id = ?1)']
-  // + :别让它按 archived 索引把全部照片扫一遍再挑相册里的,先从 album_assets 取这几张
-  where.push(view === 'archived' ? '+archived = 1' : '+archived = 0')
-  if (view === 'favorite') where.push('favorite = 1')
-  addTypeFilters(c, where, arg)
-  addSearchFilter(c, where, arg)
-  return { where, args, arg, asc: c.req.query('order') === 'asc', added: c.req.query('order') === 'added' ? ADDED_ALBUM : null }
-}
-
-// 每月张数能不能直接读计数表(month_counts / album_month_counts,见 migrations/0013):只带 view、types、hideScreenshots(以及主页的 archived=1)时可以;
-// 带搜索、地点、标签、大类、人物、notInAlbum 时不行,返回 null,照常现数。条件和 photoFilter / albumFilter 一一对应
-function countedFilter(c: QueryCtx, albumId: string | null): { table: string; where: string[]; args: (string | number)[] } | null {
-  if (['q', 'tag', 'category', 'docKind', 'country', 'province', 'place', 'person', 'trip', 'memory'].some((k) => c.req.query(k)) || ['noLocation', 'notInAlbum', 'selfie', 'recent', 'featured'].some((k) => c.req.query(k) === '1') || c.req.query('day')) return null
-  const view = c.req.query('view') ?? 'home'
-  const where: string[] = []
-  const args: (string | number)[] = []
-  if (albumId) where.push(`album_id = ?${args.push(albumId)}`)
-  if (view === 'archived') where.push('archived = 1')
-  else if (albumId || view === 'favorite' || c.req.query('archived') !== '1') where.push('archived = 0')
-  if (view === 'favorite' || c.req.query('favorite') === '1') where.push('favorite = 1')
-  const types = (c.req.query('types') ?? '').split(',').filter((t) => ['photo', 'live', 'video', 'screenshot'].includes(t))
-  if (types.length) {
-    const parts = types.map((t) => (t === 'screenshot' ? 'screenshot = 1' : `kind = '${t}'`))
-    where.push(`(${parts.join(' OR ')})`)
-  }
-  if (c.req.query('hideScreenshots') === '1') where.push('screenshot = 0')
-  return { table: albumId ? 'album_month_counts' : 'month_counts', where, args }
-}
-
-function timelineRoutes(
-  prefix: string,
-  filterOf: (c: QueryCtx & { env: Bindings }) => Promise<PhotoFilter | null | 'bad'>,
-  countedOf: (c: QueryCtx) => ReturnType<typeof countedFilter>,
-) {
-  const run = async (c: Context<{ Bindings: Bindings }>, body: (f: PhotoFilter, db: D1Database) => Promise<Record<string, unknown>>) => {
-    try {
-      const f = await filterOf(c)
-      if (f === 'bad') return c.json({ success: false, error: '参数不合法' }, 400)
-      if (!f) return c.json({ success: false, error: '相册集不存在' }, 404)
-      return c.json({ success: true, ...(await body(f, c.env.photogallery_d1)) })
-    } catch (error) {
-      return c.json({ success: false, error: String(error) }, 500)
-    }
-  }
-
-  // 每个月多少张,按当前排序方向排好:[{ month: 'YYYY-MM', count }]。
-  // 不让浏览器缓存:前端用它核对加载到的照片,读到旧数据会对不上
-  app.get(`${prefix}/buckets`, (c) =>
-    run(c, async ({ where, args, asc, added }, db) => {
-      // 能读计数表就读计数表(每月几行),不用把符合条件的照片全数一遍
-      const counted = countedOf(c)
-      if (added) {
-        // 按加入先后排:不分月,整条时间线一个桶
-        const row = counted
-          ? await db.prepare(`SELECT SUM(n) AS n FROM ${counted.table} ${whereSql(counted.where)}`).bind(...counted.args).first<{ n: number | null }>()
-          : await db.prepare(`SELECT COUNT(*) AS n FROM assets ${whereSql(where)}`).bind(...args).first<{ n: number | null }>()
-        const n = row?.n ?? 0
-        return { buckets: n > 0 ? [{ month: ADDED_BUCKET, count: n }] : [] }
-      }
-      if (counted) {
-        const { results } = await db
-          .prepare(`SELECT month, SUM(n) AS count FROM ${counted.table} ${whereSql(counted.where)} GROUP BY month HAVING SUM(n) > 0 ORDER BY month ${asc ? 'ASC' : 'DESC'}`)
-          .bind(...counted.args)
-          .all<{ month: string; count: number }>()
-        return { buckets: results }
-      }
-      const { results } = await db
-        .prepare(`SELECT ${MONTH_SQL} AS month, COUNT(*) AS count FROM assets ${whereSql(where)} GROUP BY month ORDER BY month ${asc ? 'ASC' : 'DESC'}`)
-        .bind(...args)
-        .all<{ month: string; count: number }>()
-      return { buckets: results }
-    }),
-  )
-
-  // 从某个月(month=YYYY-MM)的第 skip 张开始(按当前排序),取 limit 张;这个月不够会接着取后面月份的
-  app.get(`${prefix}/slice`, (c) =>
-    run(c, async ({ where, args, arg, asc, added }, db) => {
-      const skip = Math.max(0, parseInt(c.req.query('skip') ?? '') || 0)
-      const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '') || CONFIG.PAGE_SIZE_DEFAULT, 1), CONFIG.PAGE_SIZE_MAX)
-      if (!added) {
-        const range = monthRange(c.req.query('month'))
-        if (!range) throw new Error('month 格式应为 YYYY-MM')
-        where.push(asc ? `taken_at >= ${arg(range[0])}` : `taken_at < ${arg(range[1])}`)
-      }
-      const order = added ? `${added.sort} DESC, taken_at DESC, id ASC` : `taken_at ${asc ? 'ASC' : 'DESC'}, id ASC`
-      const { results } = await db
-        .prepare(`SELECT ${ASSET_COLUMNS} FROM assets ${whereSql(where)} ORDER BY ${order} LIMIT ${arg(limit)} OFFSET ${arg(skip)}`)
-        .bind(...args)
-        .all<AssetRow>()
-      return { items: results.map(toItem) }
-    }),
-  )
-
-  // 查位置。ids=a,b,c(按优先级,最多 50 个):返回第一张在当前条件里的照片 { hit: { id, month, before } },都不在返回 hit: null。
-  // time=毫秒:返回 { month, before }。before = 这个月里排在它前面的张数(前端加上前面各月的张数就是它的位置)
-  app.get(`${prefix}/locate`, (c) =>
-    run(c, async ({ where, args, asc, added }, db) => {
-      const ids = (c.req.query('ids') ?? '').split(',').filter(Boolean).slice(0, 50)
-      const n0 = args.length
-      const p = (k: number) => `?${n0 + k}`
-      if (added) {
-        // 按加入先后排:只有一个桶,before = 排在它前面的张数(加入得更晚的,同时加入的按拍摄时间从新到旧)
-        if (!ids.length) return { month: ADDED_BUCKET, before: 0 }
-        const marks = ids.map((_, i) => p(i + 1)).join(',')
-        const { results } = await db
-          .prepare(`WITH pick AS MATERIALIZED (SELECT * FROM assets WHERE id IN (${marks})) SELECT id, taken_at, ${added.key} AS k FROM pick AS assets ${whereSql(where)}`)
-          .bind(...args, ...ids)
-          .all<{ id: string; taken_at: number; k: number }>()
-        const found = new Map(results.map((r) => [r.id, r]))
-        const id = ids.find((x) => found.has(x))
-        if (!id) return { hit: null }
-        const r = found.get(id)!
-        const row = await db
-          .prepare(`SELECT COUNT(*) AS n FROM assets ${whereSql([...where, `(${added.key} > ${p(1)} OR (${added.key} = ${p(1)} AND (taken_at > ${p(2)} OR (taken_at = ${p(2)} AND id < ${p(3)}))))`])}`)
-          .bind(...args, r.k, r.taken_at, id)
-          .first<{ n: number }>()
-        return { hit: { id, month: ADDED_BUCKET, before: row?.n ?? 0 } }
-      }
-      const beforeIn = async (t: number, id: string | null) => {
-        const month = new Date(t).toISOString().slice(0, 7)
-        const [lo, hi] = monthRange(month)!
-        const cmp = asc ? '<' : '>'
-        const cond = id === null ? `taken_at ${cmp} ${p(3)}` : `(taken_at ${cmp} ${p(3)} OR (taken_at = ${p(3)} AND id < ${p(4)}))`
-        const row = await db
-          .prepare(`SELECT COUNT(*) AS n FROM assets ${whereSql([...where, `taken_at >= ${p(1)}`, `taken_at < ${p(2)}`, cond])}`)
-          .bind(...args, lo, hi, t, ...(id === null ? [] : [id]))
-          .first<{ n: number }>()
-        return { month, before: row?.n ?? 0 }
-      }
-      if (ids.length) {
-        const marks = ids.map((_, i) => p(i + 1)).join(',')
-        const { results } = await db
-          // 先按主键取出这几张(MATERIALIZED 防止被展开),再套筛选条件;直接写在一起时查询规划器会挑 (archived, …) 索引,扫几千行
-          .prepare(`WITH pick AS MATERIALIZED (SELECT * FROM assets WHERE id IN (${marks})) SELECT id, taken_at FROM pick AS assets ${whereSql(where)}`)
-          .bind(...args, ...ids)
-          .all<{ id: string; taken_at: number }>()
-        const found = new Map(results.map((r) => [r.id, r.taken_at]))
-        const id = ids.find((x) => found.has(x))
-        if (!id) return { hit: null }
-        return { hit: { id, ...(await beforeIn(found.get(id)!, id)) } }
-      }
-      const t = Number(c.req.query('time'))
-      if (!c.req.query('time') || !Number.isFinite(t)) throw new Error('需要 ids 或 time')
-      return await beforeIn(t, null)
-    }),
-  )
-}
-
-timelineRoutes('/api/photos', async (c) => (VIEWS.includes(c.req.query('view') ?? 'home') ? photoFilter(c) : 'bad'), (c) => countedFilter(c, null))
-timelineRoutes('/api/albums/photos', albumFilter, (c) => countedFilter(c, c.req.query('albumId') ?? null))
 
 // ---------------------------------------------------------------------------
 // 网页上传

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api } from '../../../api/client'
+import { fetchAlbumItems } from '../../../hooks/useAlbums'
 import type { AlbumSummary, Item } from '../../../api/types'
 import PhotoPicker from '../shared/PhotoPicker'
 import { EditCover, EditError, EditPill, EditSheet, NameField } from '../shared/EditSheet'
@@ -66,13 +67,7 @@ export default function AlbumEditSheet({
     }
     setBusy(true)
     try {
-      const all: Item[] = []
-      let cursor: string | null = null
-      do {
-        const page: Awaited<ReturnType<typeof api.albumPhotos>> = await api.albumPhotos(edit.id, {}, cursor)
-        all.push(...page.items)
-        cursor = page.nextCursor
-      } while (cursor)
+      const all: Item[] = await fetchAlbumItems(edit.id, {})
       if (!all.length && !added.length) {
         setPicker('add') // 空相册:先去选照片
         return

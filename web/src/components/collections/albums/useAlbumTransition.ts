@@ -99,7 +99,9 @@ export function useAlbumTransition({
     const k = 1 - 0.38 * p
     const tx = ((1 - k) * b.width) / 2 + dx * 0.55
     const ty = ((1 - k) * b.height) / 2 + dy * 0.45
-    return { transform: `translate(${tx}px, ${ty}px) scale(${k})`, clipPath: `inset(0px 0px 0px 0px round ${(CARD_R * Math.min(1, p * 5)) / k}px)`, opacity: 1 }
+    // 圆角在页面坐标里固定不变:clip-path 每帧都变的话 Safari 每帧都要重画整页(照片多时拖起来卡);只变 transform 的话只是合成。
+    // 屏幕本身就是圆角,一开始就带圆角看不出来
+    return { transform: `translate(${tx}px, ${ty}px) scale(${k})`, clipPath: `inset(0px 0px 0px 0px round ${CARD_R / 0.8}px)`, opacity: 1 }
   }
   /** 模糊底的浓淡 0~1(0 时整个藏起来,平时被相册页完全盖住,不用一直算模糊) */
   const setVeil = (o: number) => {
@@ -230,6 +232,9 @@ export function useAlbumTransition({
     const el = root.current
     if (!el) return
     el.style.transformOrigin = '0 0'
+    // 整页一直放在单独的图层里(开着期间不拿掉):页面一动(右滑、缩回封面),Safari 要先给它建图层、把整页照片重画进去,
+    // 照片多时这一下两三百毫秒,正好卡在动画开头;打开动画放完它又会把图层丢掉,下次再动还得重建
+    el.style.willChange = 'transform'
     for (const a of el.getAnimations()) a.cancel() // 开发模式下 effect 会跑两次:前一次的动画不留
     if (!from) {
       setVeil(0.001)
@@ -288,7 +293,8 @@ export function useAlbumTransition({
     const el = root.current
     if (!el || leaving.current) return
     leaving.current = true
-    setMoving(true)
+    // 不再切回只挂一屏(setMoving(true)):那样关闭动画的第一帧要先卸掉几百个格子,正好和动画抢主线程,照片多的相册关起来一顿一顿的。
+    // 格子原样留着随页面一起缩,动画放完整页卸掉时页面已经看不见了
     // 从右边滑进来的(没有封面,比如点长条):原路往右滑出去,不缩回长条
     const to = openedFrom.current ? (returnRef.current?.() ?? null) : null
     clearStyle()
@@ -382,7 +388,9 @@ export function useAlbumTransition({
       const my = e.clientY - g.y
       if (g.mode === 'none') {
         // 手指要明显偏横向(1.6 倍),不然容易误触、和上下滚动抢;鼠标拖动稍微宽一点(1.3 倍,约 37° 以内)
-        if (mx > 12 && mx > Math.abs(my) * (e.pointerType === 'mouse' ? 1.3 : 1.6)) g.mode = 'swipe'
+        if (mx > 12 && mx > Math.abs(my) * (e.pointerType === 'mouse' ? 1.3 : 1.6)) {
+          g.mode = 'swipe'
+        }
         else if (Math.abs(my) > 12 || mx < -12) g.mode = 'skip'
         else return
       }

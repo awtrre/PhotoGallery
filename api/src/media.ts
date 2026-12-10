@@ -817,37 +817,6 @@ export function assetUrls(row: { id: string; key_original: string; key_video: st
   }
 }
 
-/**
- * 解析搜索框输入。
- * 能识别成日期("2026年12月"、"2026-12-02"、"2026")就按拍摄时间范围查,否则当作标签前缀。
- * 范围是 [from, to),和 taken_at 的"墙上时间按 UTC 记"口径一致。
- */
-export function parseSearch(input: string): { kind: 'date'; from: number; to: number } | { kind: 'tag'; prefix: string } | null {
-  const s = input.trim()
-  if (!s) return null
-  const m = s.match(/^(\d{4})(?:\s*(?:年|[-/.])\s*(\d{1,2})(?:\s*(?:月|[-/.])\s*(?:(\d{1,2})\s*[日号]?)?)?)?\s*年?$/)
-  if (m) {
-    const y = +m[1]
-    const mo = m[2] ? +m[2] : null
-    const d = m[3] ? +m[3] : null
-    if ((mo === null || (mo >= 1 && mo <= 12)) && (d === null || (d >= 1 && d <= 31))) {
-      const from = Date.UTC(y, mo ? mo - 1 : 0, d ?? 1)
-      const to = d ? Date.UTC(y, mo! - 1, d + 1) : mo ? Date.UTC(y, mo, 1) : Date.UTC(y + 1, 0, 1)
-      // 2 月 30 日这类不存在的日期,Date.UTC 会自动进位,这里拒绝掉
-      if (!d || new Date(from).getUTCDate() === d) return { kind: 'date', from, to }
-    }
-  }
-  return { kind: 'tag', prefix: s }
-}
-
-/** 列表游标:"拍摄时间_资产ID" */
-export const makeCursor = (takenAt: number, id: string) => `${takenAt}_${id}`
-
-export function parseCursor(s: string | undefined): { takenAt: number; id: string } | null {
-  const m = s?.match(/^(\d+)_([\s\S]+)$/)
-  return m ? { takenAt: Number(m[1]), id: m[2] } : null
-}
-
 // ---------------------------------------------------------------------------
 // 标签
 // ---------------------------------------------------------------------------

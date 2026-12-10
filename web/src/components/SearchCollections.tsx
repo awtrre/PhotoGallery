@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api } from '../api/client'
-import type { AlbumSummary, Person } from '../api/types'
+import type { AlbumSummary, Person, Pin } from '../api/types'
 import { readJSON, writeJSON } from '../lib/cache'
+import { smartCover, useStoreVersion } from '../lib/photoStore'
 import { useAlbums } from '../hooks/useAlbums'
 import { useHighlights } from '../hooks/useHighlights'
 import AlbumTile, { type OpenFrom } from './collections/albums/AlbumTile'
@@ -19,6 +20,8 @@ import ScrollBar from './common/ScrollBar'
  */
 /** Media Types / Utilities 各项在搜索页的封面 id:和 Collections 首页那条长条(pill:名字)分开,打开 / 缩回时不会找到首页的长条 */
 const searchPill = (label: string) => `search:pill:${label}`
+/** 不放照片当封面、用没有封面时的灰底:Archive(归档的照片本来就是不想看到的) */
+const NO_COVER = new Set(['archive'])
 
 export default function SearchCollections({ q, onOpen, renderCount }: { q: string; onOpen: (id: string, from: OpenFrom | null, face: AlbumSummary) => void; /** 顶上的 "N Results"(和 Library 结果同一行) */ renderCount: (text: string) => ReactNode }) {
   const { albums } = useAlbums(true, 'modified')
@@ -33,17 +36,14 @@ export default function SearchCollections({ q, onOpen, renderCount }: { q: strin
       })
       .catch(() => {})
   }, [])
-  // Media Types / Utilities 各项的封面:先用本地缓存,再在后台更新
-  const [covers, setCovers] = useState<Record<string, AlbumSummary['cover']>>(() => readJSON('collections.covers') ?? {})
-  useEffect(() => {
-    api
-      .collectionCovers([...new Set(Object.values(PILL_PIN))])
-      .then((d) => {
-        writeJSON('collections.covers', d.covers)
-        setCovers(d.covers)
-      })
-      .catch(() => {})
-  }, [])
+  // Media Types / Utilities 各项的封面:在本地照片库里算(固定过、自己选过封面的用那张,和 Pinned 里一样)
+  const v = useStoreVersion()
+  const covers = useMemo(() => {
+    const own = new Map((readJSON<Pin[]>('pins.cache') ?? []).flatMap((p) => ('own' in p && p.own ? [[p.id, p.own] as const] : [])))
+    const out: Record<string, AlbumSummary['cover']> = {}
+    for (const id of new Set(Object.values(PILL_PIN))) out[id] = smartCover(id, own.get(id)) ?? null
+    return out
+  }, [v]) // eslint-disable-line react-hooks/exhaustive-deps -- v:本地库变了就重算
   const scroller = useRef<HTMLDivElement>(null)
   // 封面大小和 Collections 首页一样(那边 ••• 里选的小 / 中;放大首栏只用在首页第一栏)
   const [size] = useState<TileSize>(() => (readJSON<string>('collections.size') === 'medium' ? 'medium' : 'small'))
@@ -57,7 +57,7 @@ export default function SearchCollections({ q, onOpen, renderCount }: { q: strin
       const def = SECTIONS[id]
       return (def.kind === 'pills' ? arrangePills(def.pills, pillOrder[id]) : [])
         .filter((p) => hit(p.label))
-        .map((p) => ({ id: searchPill(p.label), name: p.label, count: 0, createdAt: 0, updatedAt: 0, cover: covers[PILL_PIN[p.label]] ?? null }))
+        .map((p) => ({ id: searchPill(p.label), name: p.label, count: 0, createdAt: 0, updatedAt: 0, cover: NO_COVER.has(PILL_PIN[p.label]) ? null : (covers[PILL_PIN[p.label]] ?? null) }))
     }
     return [
       { title: 'Albums', faces: albums.filter((a) => hit(a.name)) },
