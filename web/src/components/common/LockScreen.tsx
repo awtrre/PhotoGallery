@@ -125,6 +125,13 @@ export default function LockScreen({
     navigator.vibrate?.(200)
   }, [])
 
+  // 当前输入同时记在 ref 里:连按很快时不会读到旧值,提交也不放进 setState 的回调里(开发模式下回调会跑两次)
+  const codeRef = useRef('')
+  const setBoth = (v: string) => {
+    codeRef.current = v
+    setCode(v)
+  }
+
   const submit = useCallback(
     async (value: string) => {
       setBusy(true)
@@ -146,13 +153,6 @@ export default function LockScreen({
     },
     [onUnlock, shake],
   )
-
-  // 当前输入同时记在 ref 里:连按很快时不会读到旧值,提交也不放进 setState 的回调里(开发模式下回调会跑两次)
-  const codeRef = useRef('')
-  const setBoth = (v: string) => {
-    codeRef.current = v
-    setCode(v)
-  }
 
   const press = useCallback(
     (d: string) => {

@@ -114,6 +114,14 @@ type Motion = {
   shown: Box | null // 当前这张最后一次画出来的位置(关闭动画从这里起飞)
 }
 
+/** Live 图:把冻结画面的画布藏回去、视频恢复(重新播放、或者整张换掉时) */
+function unfreeze(v: HTMLVideoElement | null) {
+  if (!v) return
+  delete v.dataset.frozen
+  const c = v.parentElement?.querySelector<HTMLCanvasElement>('canvas[data-freeze]')
+  if (c) c.style.visibility = 'hidden'
+}
+
 let lastWheelT = 0 // 最近一次触控板 / 滚轮事件的时间
 let lastWheelDY = 0 // 最近一次的竖向增量
 /**
@@ -1038,13 +1046,6 @@ export default function PhotoViewer({ items, startId, grid, onPatch, onClose, ke
     } catch {
       /* 画不了就照旧 */
     }
-  }
-  /** 把画布藏回去、视频恢复(重新播放、或者整张换掉时) */
-  const unfreeze = (v: HTMLVideoElement | null) => {
-    if (!v) return
-    delete v.dataset.frozen
-    const c = v.parentElement?.querySelector<HTMLCanvasElement>('canvas[data-freeze]')
-    if (c) c.style.visibility = 'hidden'
   }
   // 每次翻到 / 打开一张 Live 图都会自动播一小段(静音)。
   // 翻页时拖过一半当前张就换了,这时照片还在滑;等手松开、翻页动画走完、停稳一会儿再播(连续翻的时候不会每张都闪一下)

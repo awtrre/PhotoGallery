@@ -5,6 +5,7 @@ import type { Place, Section, Snap } from '../hooks/useTimeline'
 import ScrollBar from './common/ScrollBar'
 import { LoadingPill } from './common/Loading'
 import { useLongPress } from './common/useLongPress'
+import { FavoriteBadge } from './common/FavoriteBadge'
 
 const GAP = 12 // 行列单元格间距
 const PAD = 12 // 左右内边距
@@ -243,15 +244,6 @@ function preloadPreview(url: string) {
   preloaded.add(url)
   if (preloaded.size > 300) preloaded.clear()
   new Image().src = url
-}
-
-/** 格子左下角的小爱心(收藏的照片);长按菜单里照片缩回格子时也画这个 */
-export function FavoriteBadge() {
-  return (
-    <svg className="absolute bottom-1 left-1.5 drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)]" width="13" height="13" viewBox="0 0 24 24" fill="#fff">
-      <path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 2.8 4.5 6.5 4.5c2 0 3.5 1.1 4.3 2.6l1.2 2 1.2-2c.8-1.5 2.3-2.6 4.3-2.6 3.7 0 5.6 3.9 4.1 7.3C19.5 16.4 12 21 12 21z" />
-    </svg>
-  )
 }
 
 const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fast }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean; /** 拖滚动条中:缩略图后台解码(平时同步解码是为了滑回来时不闪,拖滚动条时一下挂上一大片,同步解码会卡住) */ fast: boolean }) {
