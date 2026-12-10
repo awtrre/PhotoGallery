@@ -174,6 +174,7 @@ Without `PASSCODE` the library is simply public, with no lock screen.
               │  Library, Collections, viewer, upload                       │
               │  Photo analysis (Web Worker + onnxruntime-web, WebGPU/WASM)  │
               │  MobileCLIP2 embedding · aesthetics · YuNet faces · mbf face features │
+              │  Local library: SQLite (OPFS) in a worker, works offline     │
               └───────────────┬────────────────────────────────────────────┘
                               │ /api/*  /media/* (same origin)
 ┌─────────────────────────────▼──────────────────────────────────────────────┐
@@ -187,6 +188,10 @@ Without `PASSCODE` the library is simply public, with no lock screen.
 └─────────────────────────────────────────────────────────────────────────────┘
       ▲ R2 event notifications (new / deleted files → queue)
 ```
+
+### Local library
+
+Every photo list (Library, albums, search, people, trips, map…) is queried in the browser, not on the server. Photo metadata lives in SQLite on OPFS (`web/src/lib/db/`), with indexed columns and small tables for albums, people, tags and search terms. The Worker only serves incremental sync (`/api/sync`: what changed since the last revision). Edits go to an outbox and show up immediately; they are layered over the synced data until the server confirms them. With several tabs open, one tab (holding a Web Lock) runs the database worker and the others query it over a BroadcastChannel; when that tab closes, another takes over.
 
 ### The daily pipeline
 
@@ -213,6 +218,7 @@ api/          Worker (TypeScript, Hono)
   migrations/       D1 migrations (from 0001)
 web/          frontend (React 19, Vite, Tailwind 4, Konsta UI)
   src/analysis/     in-browser photo analysis
+  src/lib/db/       local library (SQLite schema, queries, sync worker)
 scripts/setup.mjs   one-click deploy
 tools/analysis/     offline scripts: aesthetic head distillation, text prototypes
 ```
@@ -317,6 +323,7 @@ The whole project is designed for the Workers free plan: very little CPU per inv
 - Day-to-day reads depend only on what changed (daily summaries, incremental memories)
 - At most 300 new files imported per day; tagging and geocoding have daily caps too (`*_DAILY_LIMIT` in `CONFIG`)
 - Photo analysis runs in the browser and costs the Worker no CPU
+- Photo lists are queried locally; opening the app only fetches what changed
 - Queue consumer concurrency 2, 10 retries, failures go to the dead-letter queue
 
 In practice: the author's library has about 7000 items with a few dozen new photos a day, using only a small fraction of the free allowances.

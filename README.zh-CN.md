@@ -172,6 +172,7 @@ CLOUDFLARE_API_TOKEN=... SITE_DOMAIN=photos.example.com PASSCODE=123456 node scr
               │  图库、Collections、查看器、上传                      │
               │  照片分析(Web Worker + onnxruntime-web,WebGPU / WASM)│
               │  MobileCLIP2 向量 · 美学分 · YuNet 人脸 · mbf 人脸特征    │
+              │  本地照片库:Worker 里的 SQLite(OPFS),断网也能用      │
               └───────────────┬─────────────────────────────────────┘
                               │ /api/*  /media/*(同源)
 ┌─────────────────────────────▼──────────────────────────────────────────────┐
@@ -184,6 +185,10 @@ CLOUDFLARE_API_TOKEN=... SITE_DOMAIN=photos.example.com PASSCODE=123456 node scr
 └────────────────────────────────────────────────────────────────────────────┘
       ▲ R2 事件通知(新文件、删文件 → 队列)
 ```
+
+### 本地照片库
+
+所有照片列表(图库、相册、搜索、人物、旅行、地图……)都在浏览器里查，不走服务器。照片资料存在 OPFS 上的 SQLite 里(`web/src/lib/db/`),筛选字段建了索引，相册、人物、标签、搜索词拆成小表。Worker 只负责增量同步(`/api/sync`:上次之后变了什么)。改动先进发件箱、马上显示，在服务器确认之前叠在同步来的数据上。开了多个标签页时，拿到 Web Lock 的那个标签页开数据库线程，其他标签页通过 BroadcastChannel 问它;它关掉后由另一个接手。
 
 ### 每天的流程
 
@@ -210,6 +215,7 @@ api/          Worker(TypeScript、Hono)
   migrations/       D1 迁移(0001 起)
 web/          前端(React 19、Vite、Tailwind 4、Konsta UI)
   src/analysis/     浏览器里的照片分析
+  src/lib/db/       本地照片库(SQLite 表结构、查询、同步线程)
 scripts/setup.mjs   一键部署
 tools/analysis/     离线脚本：美学头蒸馏、文本原型
 ```
@@ -314,6 +320,7 @@ tools/analysis/     离线脚本：美学头蒸馏、文本原型
 - 派生计算每天有写入预算，用完了等明天
 - 平时的读量只和变化量有关(每天摘要、增量回忆)
 - 照片分析在浏览器里做，不占 Worker 的 CPU
+- 照片列表在本地查，打开 App 只取变了的部分
 - 队列消费并发 2,重试 10 次，失败的进死信队列
 
 实际规模：作者的库约 7000 张，日常每天几十张新照片，读写都只用到免费额度的一小部分。
