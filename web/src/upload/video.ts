@@ -5,7 +5,8 @@
 
 import { ALL_FORMATS, BlobSource, BufferTarget, CanvasSink, Conversion, ConversionCanceledError, Input, Mp4OutputFormat, Output, Quality } from 'mediabunny'
 import { UPLOAD } from './config'
-import { fitEdge, makeCovers } from './encode'
+import { makeCovers } from './encode'
+import { fitEdge } from './fit'
 import type { ConvertedImage } from './image'
 
 /** thumb、preview 在不需要封面时(Live 图的视频,封面由照片提供)为 null */
@@ -32,7 +33,7 @@ async function grabCovers(file: File): Promise<ConvertedImage> {
       }
     }
     if (!frame) throw new Error('Could not read a frame from this video')
-    return await makeCovers(frame.canvas, frame.canvas.width, frame.canvas.height)
+    return await makeCovers(frame.canvas)
   } finally {
     input.dispose()
   }

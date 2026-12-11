@@ -16,6 +16,7 @@ import cpuWasm from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url'
 import wasmParts from 'virtual:ort-wasm-parts'
 import models from 'virtual:analysis-models'
 import { ANALYSIS as A } from './config'
+import { offscreen } from '../lib/offscreen'
 
 const CPU_ONLY = self.name === 'ep=wasm'
 let ort: typeof Ort // load() 里按设备动态加载
@@ -114,14 +115,7 @@ const load = () =>
   }))
 
 // ---------- 小工具 ----------
-function canvas(w: number, h: number) {
-  const c = new OffscreenCanvas(w, h)
-  const ctx = c.getContext('2d', { willReadFrequently: true })
-  if (!ctx) throw new Error('Canvas is not available')
-  ctx.imageSmoothingEnabled = true
-  ctx.imageSmoothingQuality = 'high'
-  return { c, ctx }
-}
+const canvas = (w: number, h: number) => offscreen(w, h, { read: true })
 function normalize(v: Float32Array): Float32Array {
   let n = 0
   for (const x of v) n += x * x

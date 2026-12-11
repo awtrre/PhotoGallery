@@ -37,7 +37,7 @@ async function decode(file: File): Promise<Decoded> {
 export async function convertImage(file: File): Promise<ConvertedImage> {
   const dec = await decode(file)
   try {
-    return await makeCovers(dec.img, dec.img.naturalWidth, dec.img.naturalHeight)
+    return await makeCovers(dec.img)
   } finally {
     dec.release()
   }
