@@ -1,9 +1,8 @@
 import { useSyncExternalStore } from 'react'
-import type { AlbumSummary, Bucket, Item, MapItem, Person, TimelineSource } from '../api/types'
-import { readJSON } from './cache'
-import { onOutboxQueued, onOutboxSettled, pendingOps, type OutboxOp } from '../api/outbox'
-import { isSmart, smartTest, type Cover, type Op, type Rec, type Summary } from './db/core'
-import { CHANNEL, LEADER_LOCK, type Message, type Request } from './db/protocol'
+import type { AlbumSummary, Bucket, Item, MapItem, TimelineSource } from '../api/types'
+import { startOutbox } from '../api/outbox'
+import { isSmart, smartTest, type Cover, type Rec, type Summary } from './db/core'
+import { call, onDbMessage } from './db/link'
 
 // ---------------------------------------------------------------------------
 // 本地照片库(主线程这一侧)。所有照片的资料在浏览器里的 SQLite(OPFS)里,Library、Favorites、Archive、相册、
@@ -19,48 +18,6 @@ import { CHANNEL, LEADER_LOCK, type Message, type Request } from './db/protocol'
 
 export type { Rec }
 
-// ---------- 和数据库线程说话 ----------
-const TAB = crypto.randomUUID()
-let channel: BroadcastChannel | null = null
-let nextId = 0
-const waiting = new Map<number, { msg: Request; resolve: (v: unknown) => void; reject: (e: Error) => void }>()
-
-function link(): BroadcastChannel {
-  if (channel) return channel
-  const ch = new BroadcastChannel(CHANNEL)
-  channel = ch
-  ch.onmessage = (e: MessageEvent<Message>) => {
-    const m = e.data
-    if (m.t === 'res') {
-      if (m.to !== TAB) return
-      const w = waiting.get(m.id)
-      if (!w) return
-      waiting.delete(m.id)
-      if (m.ok) w.resolve(m.value)
-      else w.reject(new Error(m.error))
-    } else if (m.t === 'ready') {
-      // 数据库线程(重新)开好了:之前没收到回答的再问一遍
-      for (const w of waiting.values()) ch.postMessage(w.msg)
-    } else if (m.t === 'changed') setSummary(m.summary)
-  }
-  // 抢到锁的标签页开数据库线程,一直拿着锁直到标签页关掉
-  void navigator.locks.request(LEADER_LOCK, () => {
-    const w = new Worker(new URL('./db/worker.ts', import.meta.url), { type: 'module', name: 'photo-db' })
-    w.onerror = (e) => console.error('photo db', e.message)
-    return new Promise<never>(() => {})
-  })
-  return ch
-}
-
-function call<T>(method: string, ...args: unknown[]): Promise<T> {
-  const ch = link()
-  const msg: Request = { t: 'req', from: TAB, id: ++nextId, method, args }
-  return new Promise<T>((resolve, reject) => {
-    waiting.set(msg.id, { msg, resolve: resolve as (v: unknown) => void, reject })
-    ch.postMessage(msg)
-  })
-}
-
 // ---------- 张数和封面(数据库线程发过来的一份) ----------
 let summary: Summary | null = null
 let dataVersion = 0 // 数据每变一次加一
@@ -73,9 +30,12 @@ const notify = () => {
 function setSummary(s: Summary) {
   summary = s
   dataVersion++
-  refreshHeads()
+  refreshHeadsSoon()
   notify()
 }
+onDbMessage((m) => {
+  if (m.t === 'changed') setSummary(m.summary)
+})
 /** 本地库变了(同步回来新数据、叠上 / 去掉改动) */
 export function onStoreChanged(fn: () => void) {
   listeners.add(fn)
@@ -113,16 +73,6 @@ const syncSoon = (ms = 600) => {
   soon = window.setTimeout(() => void syncStore().catch(() => {}), ms)
 }
 
-/** 发件箱的一条改动交给数据库。合并人物:并进哪个人和后端一样挑:是"我"的 > 有名字的 > id 小的(从本地存着的人物列表里看;有不认识的就等同步) */
-function opOf(o: OutboxOp): Op {
-  const op: Op = { id: o.id, path: o.path, method: o.method, json: o.json }
-  if (o.path.split('?')[0] !== '/api/people/merge') return op
-  const ids = ((o.json as { ids?: unknown[] } | undefined)?.ids ?? []).filter((x): x is number => typeof x === 'number')
-  const known = (readJSON<{ people: Person[] }>('people.cache')?.people ?? []).filter((p) => ids.includes(p.id))
-  known.sort((a, b) => Number(b.isMe) - Number(a.isMe) || Number(a.name == null) - Number(b.name == null) || a.id - b.id)
-  return known.length && known.length === ids.length ? { ...op, into: known[0].id } : op
-}
-
 let started = false
 /** 启动:接上数据库线程、同步,接上发件箱和前后台 */
 export function startStore() {
@@ -133,17 +83,11 @@ export function startStore() {
     indexedDB.deleteDatabase('pg-photos')
     localStorage.removeItem('photoStore.sent')
   } catch {}
-  const queue = pendingOps().map(opOf)
-  // 对一遍发件箱:上次关掉前被丢掉的改动撤销,还在的叠上(重复报不会重复叠)
-  void call('reset', queue.map((o) => o.id)).catch(() => {})
-  for (const op of queue) void call('queued', op, Date.now()).catch(() => {})
+  // 请浏览器别在空间紧张时清掉本地库(清掉也不丢数据,只是要重新全量同步一次)
+  void navigator.storage?.persist?.().catch(() => {})
+  startOutbox()
   void whenStoreReady().catch(() => {})
   void syncStore().catch(() => {})
-  onOutboxQueued((o) => void call('queued', opOf(o), Date.now()).catch(() => {}))
-  onOutboxSettled((o, ok) => {
-    void call('settled', o.id, ok, Date.now()).catch(() => {})
-    syncSoon()
-  })
   window.addEventListener('online', () => syncSoon(0))
   // 回到前台:刚同步过(30 秒内)就不再同步,来回切 App 不会一直发请求
   document.addEventListener('visibilitychange', () => {
@@ -177,6 +121,12 @@ export const timeline = {
   },
 }
 
+/** 这些照片(按给的顺序;本地没有的跳过) */
+export async function itemsByIds(ids: string[]): Promise<Item[]> {
+  await whenStoreReady()
+  return call<Item[]>('byIds', ids)
+}
+
 /** 列表的第一张(没有为 null) */
 export async function timelineFirst(src: TimelineSource): Promise<Item | null> {
   const { buckets } = await timeline.buckets(src)
@@ -199,8 +149,13 @@ async function loadHead(key: string) {
     if (heads.get(key) === e && e.at <= at) Object.assign(e, { head: { buckets, items }, at })
   } catch {}
 }
-function refreshHeads() {
-  for (const key of heads.keys()) void loadHead(key)
+/** 数据变了:停下来 400ms 后再重取(连着改好几下、同步一页页回来时只重取一次) */
+let headsTimer: number | undefined
+function refreshHeadsSoon() {
+  window.clearTimeout(headsTimer)
+  headsTimer = window.setTimeout(() => {
+    for (const key of heads.keys()) void loadHead(key)
+  }, 400)
 }
 /** 记下这个列表,数据变了就在后台重取开头一段 */
 export function warmTimeline(src: TimelineSource) {

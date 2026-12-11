@@ -3,8 +3,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
 import { api } from '../../../api/client'
 import type { FaceCrop, Item, Person, PersonCandidate, PersonFace } from '../../../api/types'
-import { CheckIcon, PlusIcon } from '../../icons'
+import { PlusIcon } from '../../icons'
 import PhotoPicker from '../shared/PhotoPicker'
+import { Toast } from '../shared/Overlays'
+import { itemsByIds } from '../../../lib/photoStore'
 import type { Lock } from '../pinned/pins'
 import { softShadow } from '../../glassStyle'
 import { EditCover, EditError, EditPill, EditSheet, NameField } from '../shared/EditSheet'
@@ -76,67 +78,55 @@ export function PersonEditSheet({
           }}
         />
       )}
-      {layer === 'review' && <PersonReviewSheet personId={person.id} name={trimmed || person.name} onClose={() => setLayer(null)} onSave={onReviewed} />}
+      {layer === 'review' && <PersonReviewSheet personId={person.id} onClose={() => setLayer(null)} onSave={onReviewed} />}
     </>
   )
 }
 
-/** 撑满格子的脸;放在长列表(Review Photos、Add People)里,所以预览图按需加载 */
+/** 撑满格子的脸;放在长列表(Add People)里,所以预览图按需加载 */
 function FaceThumbFill({ crop }: { crop: FaceCrop | null }) {
   return <FaceThumb crop={crop} radius={0} lazy />
 }
 
-/** 一格脸:勾上的右下角蓝勾(照苹果的 Review Photos);没勾的不变暗(默认都不勾) */
-function FaceCell({ face, on, onToggle }: { face: PersonFace; on: boolean; onToggle: () => void }) {
-  return (
-    <button type="button" onClick={onToggle} className="relative aspect-square">
-      <span className="block h-full w-full overflow-hidden rounded-xl">
-        <FaceThumbFill crop={face} />
-      </span>
-      {on && (
-        <span className="bg-primary absolute right-1.5 bottom-1.5 grid h-6 w-6 place-items-center rounded-full text-white ring-2 ring-white">
-          <CheckIcon size={13} />
-        </span>
-      )}
-    </button>
-  )
-}
-
 /**
- * Review Photos(6.5,照苹果):只列存疑的照片 = 可能是他、还没归他的脸(按和他的相似度从高到低),默认不勾;
- * 勾上的归他,没勾的不动(下次还会出现),不用把他已有的照片全看一遍
+ * Review Photos(6.5,照苹果):只列存疑的照片 = 有可能是他、还没归他的脸所在的照片(按和他的相似度从高到低),默认不勾;
+ * 和 Select Photos 是同一个选照片页(整张照片,不裁人脸;长按放大)。勾上的照片里那张存疑的脸归他,没勾的不动(下次还会出现)
  */
-export function PersonReviewSheet({ personId, name, onClose, onSave }: { personId: number; name: string | null; onClose: () => void; onSave: (yes: number[]) => Promise<unknown> }) {
+export function PersonReviewSheet({ personId, onClose, onSave }: { personId: number; onClose: () => void; onSave: (yes: number[]) => Promise<unknown> }) {
   const [faces, setFaces] = useState<PersonFace[] | null>(null)
+  const [pool, setPool] = useState<Item[] | null>(null)
   const [err, setErr] = useState('')
-  const [on, setOn] = useState<Set<number>>(() => new Set())
   useEffect(() => {
     let live = true
     api
       .personFaces(personId, true)
-      .then((r) => live && setFaces(r.faces))
+      .then(async (r) => {
+        const items = await itemsByIds([...new Set(r.faces.map((f) => f.assetId))])
+        if (live) {
+          setFaces(r.faces)
+          setPool(items)
+        }
+      })
       .catch((e) => live && setErr(e instanceof Error ? e.message : String(e)))
     return () => {
       live = false
     }
   }, [personId])
-  const flip = (id: number) => setOn((s) => (s.has(id) ? new Set([...s].filter((x) => x !== id)) : new Set(s).add(id)))
   return (
-    <EditSheet title="Review Photos" level={2} canSave={on.size > 0} onSave={() => void onSave([...on])} onClose={onClose}>
-      {() => (
-        <>
-          {err && <p className="mt-3 text-[15px] text-[#ff3b30]">{err}</p>}
-          {!faces && !err && <LoadingCenter />}
-          {faces && (
-            <p className="mt-3 mb-3 text-[20px] font-bold">{faces.length ? (name ? `Is This ${name}?` : 'Is This the Same Person?') : 'No Photos to Review'}</p>
-          )}
-          {faces && faces.length > 0 && <p className="-mt-1 mb-3 text-[15px] text-black/50 dark:text-white/50">Select the photos of {name ?? 'this person'}.</p>}
-          <div className="grid grid-cols-4 gap-2">
-            {faces?.map((f) => <FaceCell key={f.id} face={f} on={on.has(f.id)} onToggle={() => flip(f.id)} />)}
-          </div>
-        </>
-      )}
-    </EditSheet>
+    <>
+    <PhotoPicker
+      level={2}
+      pool={pool ?? []}
+      loading={!pool}
+      onClose={onClose}
+      onConfirm={(picked) => {
+        const on = new Set(picked.map((i) => i.id))
+        void onSave((faces ?? []).filter((f) => on.has(f.assetId)).map((f) => f.id))
+        onClose()
+      }}
+    />
+    <Toast text={err || null} />
+    </>
   )
 }
 

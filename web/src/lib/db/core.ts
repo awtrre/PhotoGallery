@@ -25,7 +25,7 @@ export type Rec = Item & {
 /** 旅行移出的照片;回忆 id → [选的照片, 移出的照片] */
 export type Groups = { trips: Record<string, string[]>; memories: Record<string, [string[], string[]]> }
 /** 发件箱里的一条改动(见 api/outbox);into = 合并人物时并进哪个人(主线程按人物列表算好带过来) */
-export type Op = { id: string; path: string; method: string; json?: unknown; into?: number }
+export type Op = { id: string; path: string; method: string; json?: unknown; into?: number; /** 哪个标签页放进来的(发完告诉它) */ from?: string }
 export type Cover = { id: string; thumb: string } | null
 export type Summary = {
   /** 全量同步完成过(没完成时张数和封面还不全) */
@@ -108,7 +108,7 @@ CREATE TABLE memory_photos (memory_id TEXT NOT NULL, photo_id TEXT NOT NULL, PRI
 CREATE TABLE pending_ops (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, op TEXT NOT NULL, ids TEXT NOT NULL, at INTEGER NOT NULL, sent_at INTEGER);
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
 `
-const TABLES = ['photos', 'photo_albums', 'photo_people', 'photo_tags', 'photo_terms', 'photo_doc_kinds', 'trip_out', 'memory_photos', 'pending_ops', 'meta']
+const TABLES = ['done_ops', 'photos', 'photo_albums', 'photo_people', 'photo_tags', 'photo_terms', 'photo_doc_kinds', 'trip_out', 'memory_photos', 'pending_ops', 'meta']
 
 /** 不分大小写比较(只折叠英文字母,其他字照原样) */
 export const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
@@ -348,6 +348,8 @@ export class Store {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       this.db.exec('COMMIT')
     }
+    // 处理完的改动(发完同步回来了、或者服务器不收)记 7 天:同一条又被放进来(标签页交接时重发的)不会再发一遍
+    this.db.exec('CREATE TABLE IF NOT EXISTS done_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID')
     this.ops = this.rows<{ op: string; at: number; sent_at: number | null }>('SELECT op, at, sent_at FROM pending_ops ORDER BY seq').map((r) => ({ op: JSON.parse(r.op) as Op, at: r.at, sentAt: r.sent_at }))
   }
 
@@ -411,6 +413,7 @@ export class Store {
 
   // ----- 写一张照片(唯一的写入口:主表这一行 + 它在各小表里的几行) -----
   private writeRow(r: Rec, srv: string) {
+    this.touch(this.itemOf(r.id), r)
     const loc = r.location && Object.keys(r.location).length ? r.location : null
     this.run(
       `INSERT INTO photos (id, taken_at, month, kind, category, archived, favorite, selfie, flagged_at, featured_at, viewed_at, lat, lon, country, province, place, no_loc, item, srv)
@@ -454,9 +457,35 @@ export class Store {
     for (const t of ['photo_albums', 'photo_people', 'photo_tags', 'photo_doc_kinds', 'photo_terms']) this.run(`DELETE FROM ${t} WHERE photo_id = ?`, [id])
   }
   private deleteRow(id: string) {
+    this.touch(this.itemOf(id), null)
     this.clearChildren(id)
     this.run('DELETE FROM photos WHERE id = ?', [id])
   }
+  private itemOf(id: string): Rec | null {
+    const it = this.value('SELECT item FROM photos WHERE id = ?', [id])
+    return typeof it === 'string' ? (JSON.parse(it) as Rec) : null
+  }
+
+  // ----- 张数和封面:只重算这次改到的那几项 -----
+  private sum: Omit<Summary, 'owned' | 'full' | 'size'> = { counts: {}, covers: {}, albums: {} }
+  private dirty = { all: true, keys: new Set<string>(), albums: new Set<string>() }
+  /** 一张照片从 a 变成 b(null = 没有):记下哪些智能集合、哪些相册的张数 / 封面可能变了 */
+  private touch(a: Rec | null, b: Rec | null) {
+    if (this.dirty.all) return
+    const same = !!a && !!b && a.takenAt === b.takenAt && a.thumb === b.thumb && a.archived === b.archived
+    const check = (key: string, test: (r: Rec) => boolean) => {
+      const x = !!a && test(a)
+      const y = !!b && test(b)
+      if ((x || y) && !(x && y && same)) this.dirty.keys.add(key)
+    }
+    for (const [k, t] of Object.entries(SMART)) check(k, t.test)
+    check('map', (r) => !r.archived && r.geo != null)
+    if (a?.featuredAt !== b?.featuredAt || (a?.featuredAt != null && !same)) this.dirty.keys.add('featured')
+    if (a?.viewedAt !== b?.viewedAt || ((a?.viewedAt ?? b?.viewedAt) != null && !same)) this.dirty.keys.add('recentlyViewed')
+    for (const album of new Set([...Object.keys(a?.albums ?? {}), ...Object.keys(b?.albums ?? {})]))
+      if (!(same && a!.albums[album] === b!.albums[album])) this.dirty.albums.add(album)
+  }
+
   /** 服务器的这份叠上所有还没确认的改动 */
   private shown(srv: Rec): Rec {
     let r = srv
@@ -524,9 +553,9 @@ export class Store {
   }
 
   // ----- 发件箱的改动 -----
-  /** 放进发件箱(同一条重复报来不重复记) */
+  /** 放进发件箱(同一条重复报来不重复记);发件箱就是 pending_ops 里还没发的那些,所有标签页共用 */
   queued(op: Op, at = Date.now()): boolean {
-    if (this.ops.some((o) => o.op.id === op.id)) return false
+    if (this.ops.some((o) => o.op.id === op.id) || this.value('SELECT 1 FROM done_ops WHERE id = ?', [op.id]) !== undefined) return false
     // 影响到哪些照片:列出来的;删相册 / 合并人物是相册 / 人物里现有的全部
     const del = albumDeleted(op)
     const from = mergedFrom(op)
@@ -538,14 +567,26 @@ export class Store {
         : pathOf(op) === '/api/people/remove'
           ? (b.assets ?? []).filter((x): x is string => typeof x === 'string')
           : listedIds(op)
-    if (!ids.length && !groupOp(op)) return false // 不影响照片的改动(改相册名、固定……)
     this.tx(() => {
       this.run('INSERT INTO pending_ops (id, op, ids, at) VALUES (?, ?, ?, ?)', [op.id, JSON.stringify(op), JSON.stringify(ids), at])
       this.ops.push({ op, at, sentAt: null })
+      this.setMeta('enqueued', this.enqueued() + 1)
       this.recompute(ids)
       if (groupOp(op)) this.writeGroups()
     })
-    return true
+    return ids.length > 0 || groupOp(op) // 改相册名、固定这类不影响照片的,显示不变
+  }
+  /** 下一条要发的(按放进来的先后) */
+  nextToSend(): Op | null {
+    return this.ops.find((o) => o.sentAt === null)?.op ?? null
+  }
+  /** 还没发出去的有几条 */
+  queueSize() {
+    return this.ops.filter((o) => o.sentAt === null).length
+  }
+  /** 一共放进来过几条(读接口据此判断读的途中有没有新的改动) */
+  enqueued() {
+    return this.meta<number>('enqueued') ?? 0
   }
   /** 发完了:ok = 服务器收了(等下一次同步回来再拿掉);否则服务器不收,马上撤销 */
   settled(id: string, ok: boolean, at = Date.now()): boolean {
@@ -559,13 +600,6 @@ export class Store {
     this.run('UPDATE pending_ops SET sent_at = ? WHERE id = ?', [at, id])
     return false
   }
-  /** 打开 App 时对一遍:发件箱里已经没有、也没发出去的(上次关掉前被丢掉了)撤销 */
-  reset(queue: string[]): boolean {
-    const keep = new Set(queue)
-    const gone = this.ops.filter((o) => o.sentAt === null && !keep.has(o.op.id)).map((o) => o.op.id)
-    if (gone.length) this.drop(gone)
-    return gone.length > 0
-  }
   private drop(ids: string[]) {
     const gone = new Set(ids)
     this.tx(() => {
@@ -575,7 +609,9 @@ export class Store {
         const affected = this.value('SELECT ids FROM pending_ops WHERE id = ?', [id])
         if (typeof affected === 'string') touched.push(...(JSON.parse(affected) as string[]))
         this.run('DELETE FROM pending_ops WHERE id = ?', [id])
+        this.run('INSERT OR IGNORE INTO done_ops (id, at) VALUES (?, ?)', [id, Date.now()])
       }
+      this.run('DELETE FROM done_ops WHERE at < ?', [Date.now() - 7 * 86_400_000])
       for (const o of this.ops) if (gone.has(o.op.id) && groupOp(o.op)) groups = true
       this.ops = this.ops.filter((o) => !gone.has(o.op.id))
       this.recompute(touched)
@@ -640,46 +676,72 @@ export class Store {
     const p = planOf(src, Date.now())
     return this.items(`SELECT p.item FROM ${p.from}${whereOf(p)}${orderBy(p)}`, p.params)
   }
+  /** 这些照片(按给的顺序;本地没有的跳过) */
+  byIds(ids: string[]): Rec[] {
+    const got = new Map(this.rows<{ id: string; item: string }>('SELECT id, item FROM photos WHERE id IN (SELECT value FROM json_each(?))', [JSON.stringify(ids)]).map((r) => [r.id, r.item]))
+    return ids.flatMap((id) => {
+      const it = got.get(id)
+      return it ? [JSON.parse(it) as Rec] : []
+    })
+  }
   private items(sql: string, params: unknown[]): Rec[] {
     return this.rows<{ item: string }>(sql, params).map((r) => JSON.parse(r.item) as Rec)
   }
 
   // ----- Collections 的张数和封面、相册、地图、标签 -----
+  /** Collections 的张数和封面:第一次全算,之后只重算这期间改到的那几项(见 touch) */
   summary(owned: string[] = []): Summary {
-    const counts: Record<string, number> = {}
-    const covers: Record<string, Cover> = {}
+    const { counts, covers, albums } = this.sum
+    const all = this.dirty.all
+    const want = (k: string) => all || this.dirty.keys.has(k)
     const cover = (sql: string, params: unknown[] = []) => {
       const r = this.rows<{ item: string }>(sql, params)[0]
       if (!r) return null
       const it = JSON.parse(r.item) as Rec
       return { id: it.id, thumb: it.thumb }
     }
-    for (const [k, s] of Object.entries(SMART)) {
-      counts[k] = Number(this.value(`SELECT COUNT(*) FROM photos WHERE ${s.sql}`, s.params))
-      covers[k] = cover(`SELECT item FROM photos WHERE ${s.sql}${NEWEST}`, s.params)
+    for (const [k, s] of Object.entries(SMART))
+      if (want(k)) {
+        counts[k] = Number(this.value(`SELECT COUNT(*) FROM photos WHERE ${s.sql}`, s.params))
+        covers[k] = cover(`SELECT item FROM photos WHERE ${s.sql}${NEWEST}`, s.params)
+      }
+    // Media Types / Utilities 的封面跟着视频 / 文档变
+    if (want('videos')) covers.mediaTypes = covers.videos
+    if (want('documents')) covers.utilities = covers.documents
+    if (want('map')) {
+      covers.map = cover(`SELECT item FROM photos WHERE ${COVER_ONLY.map.sql}${NEWEST}`)
+      counts.map = Number(this.value(`SELECT COUNT(*) FROM photos WHERE ${COVER_ONLY.map.sql}`))
     }
-    for (const [k, s] of Object.entries(COVER_ONLY)) covers[k] = cover(`SELECT item FROM photos WHERE ${s.sql}${NEWEST}`, s.params)
-    counts.map = Number(this.value(`SELECT COUNT(*) FROM photos WHERE ${COVER_ONLY.map.sql}`))
     // 精选:最新进精选的那张;最近查看:最近看的那张(没归档的),张数 = 最近看过的 1000 张里没归档的
-    covers.featured = cover('SELECT item FROM photos WHERE featured_at IS NOT NULL AND archived = 0 ORDER BY featured_at DESC LIMIT 1')
-    covers.recentlyViewed = cover('SELECT item FROM photos WHERE viewed_at IS NOT NULL AND archived = 0 ORDER BY viewed_at DESC LIMIT 1')
-    counts.recentlyViewed = Number(this.value(`SELECT COUNT(*) FROM (SELECT archived FROM photos WHERE viewed_at IS NOT NULL ORDER BY viewed_at DESC LIMIT ${RECENT_MAX}) WHERE archived = 0`))
-    // 相册:张数不含归档的,封面(没自己选过时)= 最早加进去的一张
-    const albums: Summary['albums'] = {}
-    for (const r of this.rows<{ album_id: string; n: number }>('SELECT pa.album_id, SUM(p.archived = 0) AS n FROM photo_albums pa CROSS JOIN photos p ON p.id = pa.photo_id GROUP BY pa.album_id'))
-      albums[r.album_id] = { count: Number(r.n), first: null }
-    for (const r of this.rows<{ album_id: string; item: string }>(
-      'SELECT f.album_id, p.item FROM (SELECT album_id, photo_id, MIN(ord) FROM photo_albums GROUP BY album_id) f CROSS JOIN photos p ON p.id = f.photo_id',
-    )) {
-      const it = JSON.parse(r.item) as Rec
-      if (albums[r.album_id]) albums[r.album_id].first = { id: it.id, thumb: it.thumb }
+    if (want('featured')) covers.featured = cover('SELECT item FROM photos WHERE featured_at IS NOT NULL AND archived = 0 ORDER BY featured_at DESC LIMIT 1')
+    if (want('recentlyViewed')) {
+      covers.recentlyViewed = cover('SELECT item FROM photos WHERE viewed_at IS NOT NULL AND archived = 0 ORDER BY viewed_at DESC LIMIT 1')
+      counts.recentlyViewed = Number(this.value(`SELECT COUNT(*) FROM (SELECT archived FROM photos WHERE viewed_at IS NOT NULL ORDER BY viewed_at DESC LIMIT ${RECENT_MAX}) WHERE archived = 0`))
     }
+    // 相册:张数不含归档的,封面(没自己选过时)= 最早加进去的一张
+    if (all) {
+      for (const k of Object.keys(albums)) delete albums[k]
+      for (const r of this.rows<{ album_id: string; n: number }>('SELECT pa.album_id, SUM(p.archived = 0) AS n FROM photo_albums pa CROSS JOIN photos p ON p.id = pa.photo_id GROUP BY pa.album_id'))
+        albums[r.album_id] = { count: Number(r.n), first: null }
+      for (const r of this.rows<{ album_id: string; item: string }>(
+        'SELECT f.album_id, p.item FROM (SELECT album_id, photo_id, MIN(ord) FROM photo_albums GROUP BY album_id) f CROSS JOIN photos p ON p.id = f.photo_id',
+      )) {
+        const it = JSON.parse(r.item) as Rec
+        if (albums[r.album_id]) albums[r.album_id].first = { id: it.id, thumb: it.thumb }
+      }
+    } else
+      for (const a of this.dirty.albums) {
+        const first = cover('SELECT p.item FROM photo_albums pa CROSS JOIN photos p ON p.id = pa.photo_id WHERE pa.album_id = ? ORDER BY pa.ord LIMIT 1', [a])
+        if (!first) delete albums[a]
+        else albums[a] = { count: Number(this.value('SELECT SUM(p.archived = 0) FROM photo_albums pa CROSS JOIN photos p ON p.id = pa.photo_id WHERE pa.album_id = ?', [a])), first }
+      }
+    this.dirty = { all: false, keys: new Set(), albums: new Set() }
     const own: Record<string, Rec> = {}
     for (const id of new Set(owned)) {
-      const it = this.value('SELECT item FROM photos WHERE id = ?', [id])
-      if (typeof it === 'string') own[id] = JSON.parse(it) as Rec
+      const it = this.itemOf(id)
+      if (it) own[id] = it
     }
-    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts, covers, albums, owned: own }
+    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts: { ...counts }, covers: { ...covers }, albums: { ...albums }, owned: own }
   }
   /** 地图上的照片:有坐标、没归档的,新的在前 */
   mapItems(limit = -1): (Rec & { lat: number; lon: number })[] {

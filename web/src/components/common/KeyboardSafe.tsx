@@ -99,7 +99,9 @@ export function SheetPanel({
   children: ReactNode
 }) {
   return (
-    <div ref={panelRef} className={`absolute inset-x-0 bottom-0 transition-transform duration-300 ease-out ${on ? 'translate-y-0' : 'translate-y-full'}`} style={{ top: sheetTop(level) }}>
+    // will-change:整块一直放在单独的图层里(和右滑返回的页一样)。不这样的话手指一往下拉,Safari 要先给它建图层、把里面几百张照片重画进去,
+    // 正好卡在拉的开头;升起来的动画放完它又会把图层丢掉,下次再拉还得重建
+    <div ref={panelRef} className={`absolute inset-x-0 bottom-0 transition-transform duration-300 ease-out will-change-transform ${on ? 'translate-y-0' : 'translate-y-full'}`} style={{ top: sheetTop(level) }}>
       {/* contain: paint:里面 fixed 定位的东西(长按预览的暗罩、浮起来的照片)也以这块为准、被圆角裁掉,不会露到 sheet 外面 */}
       <div className={`absolute inset-0 overflow-hidden rounded-t-[40px] [contain:paint] ${bg} ${className}`} style={style}>
         {children}

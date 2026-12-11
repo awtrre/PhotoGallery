@@ -2,11 +2,15 @@ import { useCallback, useEffect, useRef } from 'react'
 import { spendWheelBack, wheelBackSpent } from './wheelBack'
 import { useLatest } from '../../hooks/useLatest'
 import { fromHomeBar } from './edgeBack'
+import { driveAnimations } from './driveAnimations'
 
 const EASE = 'cubic-bezier(0.2, 0.9, 0.25, 1)'
 
 /** 正在被触控板拉着的那一页(同一时间只让一页跟着走,叠着的 sheet 不会一起被拉) */
 let wheelOwner: HTMLElement | null = null
+
+/** 顶上这一条(叉、标题、勾那一行)按下往下拉总是拉 sheet,不管下面的内容滚到了哪里(和苹果的一样) */
+const TOP_BAND = 76
 
 /** 手指下面、在 panel 里面的第一个能竖着滚的元素(没有返回 null) */
 function scrollerOf(target: EventTarget | null, panel: HTMLElement): HTMLElement | null {
@@ -20,7 +24,7 @@ function scrollerOf(target: EventTarget | null, panel: HTMLElement): HTMLElement
 /**
  * 底部升起的页(sheet)往下拉关闭:手指往下拉,整页跟着往下走、背后的暗罩跟着变淡;
  * 松手时拉过四分之一高度或者甩得够快就滑下去关掉,否则弹回原位。
- * 里面有能滚动的内容(照片网格、相册列表)时,只有滚到最顶上再往下拉才算拉 sheet,否则照常滚动。
+ * 里面有能滚动的内容(照片网格、相册列表)时,只有滚到最顶上再往下拉才算拉 sheet,否则照常滚动;从顶上那一条(TOP_BAND)往下拉总是拉 sheet。
  * dismiss():叉、点暗罩用,同样滑下去再关闭(和升起的动画正好相反)
  */
 export function useSheetDrag(onClose: () => void, { disabled = () => false }: { disabled?: () => boolean } = {}) {
@@ -38,13 +42,14 @@ export function useSheetDrag(onClose: () => void, { disabled = () => false }: { 
     el.style.transition = 'none'
     el.style.transform = ''
     const ms = Math.max(160, 300 * (1 - fromY / H))
-    const a = el.animate([{ transform: `translateY(${fromY}px)` }, { transform: `translateY(${H}px)` }], { duration: ms, easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)', fill: 'forwards' })
+    const anims = [el.animate([{ transform: `translateY(${fromY}px)` }, { transform: `translateY(${H}px)` }], { duration: ms, easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)', fill: 'both' })]
     const b = backdrop.current
     if (b) {
       b.style.transition = 'none'
-      b.animate([{ opacity: getComputedStyle(b).opacity }, { opacity: 0 }], { duration: ms, fill: 'forwards' })
+      anims.push(b.animate([{ opacity: getComputedStyle(b).opacity }, { opacity: 0 }], { duration: ms, fill: 'both' }))
     }
-    a.onfinish = () => onCloseRef.current()
+    // 每帧由主线程推进(和右滑返回一样):交给浏览器自己播时,松手后 sheet 会先停在原处一下才往下走
+    driveAnimations(anims, ms, () => onCloseRef.current())
   }, [onCloseRef])
 
   useEffect(() => {
@@ -70,7 +75,8 @@ export function useSheetDrag(onClose: () => void, { disabled = () => false }: { 
       // 输入框、滚动条、自己处理拖动的(列表里拖动排序的三条杠,标了 data-no-sheet-drag)不当成往下拉关闭
       if ((e.target as HTMLElement).closest('input, textarea, [role=scrollbar], [data-no-sheet-drag]')) return
       const sc = scrollerOf(e.target, el)
-      g = { id: e.pointerId, x: e.clientX, y: e.clientY, mode: 'none', ly: e.clientY, lt: e.timeStamp, v: 0, atTop: !sc || sc.scrollTop <= 0 }
+      const band = e.clientY - el.getBoundingClientRect().top < TOP_BAND
+      g = { id: e.pointerId, x: e.clientX, y: e.clientY, mode: 'none', ly: e.clientY, lt: e.timeStamp, v: 0, atTop: band || !sc || sc.scrollTop <= 0 }
     }
     const move = (e: PointerEvent) => {
       if (!g || e.pointerId !== g.id || g.mode === 'skip') return
@@ -91,7 +97,8 @@ export function useSheetDrag(onClose: () => void, { disabled = () => false }: { 
     const up = (e: PointerEvent) => {
       if (!g || e.pointerId !== g.id) return
       const dragged = g.mode === 'drag'
-      const dy = Math.max(0, e.clientY - g.y)
+      // pointercancel 的坐标常常是 (0, 0)(和右滑返回一样):用最后一次移动的位置
+      const dy = Math.max(0, (e.type === 'pointercancel' ? g.ly : e.clientY) - g.y)
       const v = g.v
       g = null
       if (!dragged) return

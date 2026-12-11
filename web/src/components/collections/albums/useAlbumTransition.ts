@@ -4,6 +4,7 @@ import { createLift, type Lift } from '../../common/chrome'
 import { spendWheelBack, wheelBackCanStart, wheelBackSpent } from '../../common/wheelBack'
 import { useLatest } from '../../../hooks/useLatest'
 import { useSwipeBack } from '../../common/useSwipeBack'
+import { driveAnimations } from '../../common/driveAnimations'
 
 // 曲线照查看器(springCurve):一开始走得快、后面慢慢停稳;时长比查看器略短一点
 const OPEN_MS = 280
@@ -322,29 +323,7 @@ export function useAlbumTransition({
     // 两样在同一帧里一起改,卡的时候顶多不够顺,不会对不上;封面图的淡入也一起推进
     const anim = el.animate([start, end], { duration: ms, easing: EASE_CLOSE, fill: 'both' })
     const anims = [anim, coverAnim].filter((a): a is Animation => !!a)
-    for (const a of anims) a.pause()
-    const t0 = performance.now()
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      window.clearTimeout(fallback)
-      onBackRef.current()
-    }
-    const step = (now: number) => {
-      if (done) return
-      // rAF 给的是这一帧开始的时间,可能早于 t0(触控板两指横滑时是在滚轮事件 / 计时器里、一帧中间开始退场的):
-      // 负的时间在 fill 'forwards' 下等于没动画,页面会弹回全屏、封面图不透明地盖满一帧
-      const t = Math.min(ms, Math.max(0, now - t0))
-      for (const a of anims) a.currentTime = t
-      if (t >= ms) requestAnimationFrame(finish) // 最后一帧(正好盖在封面上)画出来以后再关
-      else requestAnimationFrame(step)
-    }
-    requestAnimationFrame(step)
-    const fallback = window.setTimeout(() => {
-      for (const a of anims) a.currentTime = ms
-      finish()
-    }, ms + 600) // 页面在后台时 requestAnimationFrame 不跑
+    driveAnimations(anims, ms, () => onBackRef.current())
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** 返回按钮 */

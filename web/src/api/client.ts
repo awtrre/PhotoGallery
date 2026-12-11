@@ -1,5 +1,5 @@
 import { notifyAuthRequired } from './auth'
-import { enqueue, outboxIdle, setOutboxSender, writeSeq, wroteRecently } from './outbox'
+import { enqueue, outboxIdle, writeSeq, wroteRecently } from './outbox'
 import { storeSize, syncStore, timeline, whenStoreReady } from '../lib/photoStore'
 import { broadcastViewed } from '../lib/itemEvents'
 import type { AlbumList, Highlights, Item, TimelineSource, AlbumSort, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
@@ -7,13 +7,8 @@ import type { AlbumList, Highlights, Item, TimelineSource, AlbumSort, Location, 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
 const BASE = import.meta.env.VITE_API_BASE ?? ''
 
-export class ApiError extends Error {
-  status: number
-  constructor(message: string, status: number) {
-    super(message)
-    this.status = status
-  }
-}
+import { ApiError } from './error'
+export { ApiError }
 
 /** 真正发请求:统一处理 success:false 和网络错误,出错抛 ApiError(message 来自后端;上传相关接口是英文,其他接口可能是中文;网络不通 status = 0) */
 async function send<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
@@ -50,7 +45,6 @@ async function request<T>(path: string, init?: RequestInit & { json?: unknown })
 
 /** 改东西的接口:进发件箱(断网、关掉 App 都不丢,按顺序发,网络不通就过一会儿再试)。界面要先改好,不等它 */
 const queued = <T,>(path: string, method: string, json?: unknown) => enqueue<T>(path, method, json)
-setOutboxSender((op) => send(op.path, { method: op.method, json: op.json }))
 
 /** 上传一个文件(请求体就是文件本身),带上传进度。fetch 拿不到上传进度,所以这里用 XMLHttpRequest;错误处理和 request 一致 */
 function sendBlob<T>(method: 'PUT' | 'POST', path: string, blob: Blob, opts: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal } = {}): Promise<T> {

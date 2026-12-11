@@ -73,6 +73,68 @@ async function syncOnce() {
   }
 }
 
+// ---------- 发件箱:所有标签页放进来的改动,在这里按顺序一条条发 ----------
+const SERVER_TRIES = 6 // 服务器出错(5xx)最多重试这么多次就放弃;网络不通一直重试
+const backoff = (tries: number) => Math.min(30_000, 1000 * 2 ** Math.min(tries, 5))
+const tries = new Map<string, number>()
+let pumping = false
+let paused = false // 会话过期(401):等重新登录后再发
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let syncTimer: ReturnType<typeof setTimeout> | undefined
+const outboxState = () => ({ size: store.queueSize(), seq: store.enqueued() })
+const postOutbox = () => post({ t: 'outbox', ...outboxState() })
+
+async function pump() {
+  if (pumping || paused) return
+  pumping = true
+  clearTimeout(retryTimer)
+  try {
+    for (let op = store.nextToSend(); op && !paused; op = store.nextToSend()) {
+      let status = 0
+      let data: { success?: boolean; error?: string } | null = null
+      try {
+        const res = await fetch(BASE + op.path, {
+          method: op.method,
+          headers: op.json !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: op.json !== undefined ? JSON.stringify(op.json) : undefined,
+        })
+        status = res.status
+        data = await res.json().catch(() => null)
+        if (res.ok && data?.success) {
+          tries.delete(op.id)
+          store.settled(op.id, true)
+          post({ t: 'settled', op, ok: true, value: data })
+          postOutbox()
+          // 发完一会儿同步一次:服务器的新数据回来后,这条就不用再叠了
+          clearTimeout(syncTimer)
+          syncTimer = setTimeout(() => void sync(), 600)
+          continue
+        }
+      } catch {
+        status = 0 // 网络不通
+      }
+      if (status === 401) {
+        paused = true
+        post({ t: 'auth' })
+        break
+      }
+      const n = (tries.get(op.id) ?? 0) + 1
+      tries.set(op.id, n)
+      if (status === 0 || status === 408 || status === 429 || (status >= 500 && n < SERVER_TRIES)) {
+        retryTimer = setTimeout(() => void pump(), backoff(n))
+        break
+      }
+      // 服务器明确不收:丢掉这条,撤销它在本地的效果,告诉放进来的标签页
+      tries.delete(op.id)
+      if (store.settled(op.id, false)) changedSoon()
+      post({ t: 'settled', op, ok: false, error: data?.error ?? `Request failed (${status})`, status })
+      postOutbox()
+    }
+  } finally {
+    pumping = false
+  }
+}
+
 // ---------- 通知各标签页 ----------
 /** 智能集合自己选的封面:各标签页问过的照片,张数和封面里一起带上 */
 const owned = new Set<string>()
@@ -100,14 +162,25 @@ const methods: Record<string, (...a: never[]) => unknown> = {
     ids.forEach((id) => owned.add(id))
     return store.summary([...owned])
   },
-  queued: (op: Op, at: number) => store.queued(op, at) && changedSoon(),
-  settled: (id: string, ok: boolean, at: number) => store.settled(id, ok, at) && changedSoon(),
-  reset: (ids: string[]) => store.reset(ids) && changedSoon(),
+  /** 放进发件箱(重复放同一条不会重复记) */
+  enqueue: (op: Op, at: number) => {
+    if (store.queued(op, at)) changedSoon()
+    postOutbox()
+    void pump()
+  },
+  /** 登录后:接着发(会话过期停下的也接着发) */
+  resume: () => {
+    paused = false
+    void pump()
+    return outboxState()
+  },
+  pump: () => void pump(),
   buckets: (src) => store.buckets(src),
   slice: (src, month: string, skip: number, limit: number) => store.slice(src, month, skip, limit),
   locateIds: (src, ids: string[]) => store.locateIds(src, ids),
   locateTime: (src, time: number) => store.locateTime(src, time),
   all: (src) => store.all(src),
+  byIds: (ids: string[]) => store.byIds(ids),
   mapItems: (limit?: number) => store.mapItems(limit),
   geoNear: (at: number) => store.geoNear(at),
   tagCounts: () => store.tagCounts(),
@@ -127,3 +200,5 @@ ch.onmessage = async (e: MessageEvent<Message>) => {
   }
 }
 post({ t: 'ready' })
+postOutbox()
+void pump()

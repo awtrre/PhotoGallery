@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { spendWheelBack, wheelBackCanStart, wheelBackSpent } from './wheelBack'
 import { useLatest } from '../../hooks/useLatest'
+import { driveAnimations } from './driveAnimations'
 
 const EASE = 'cubic-bezier(0.2, 0.9, 0.25, 1)'
 // 左边缘的阴影:页面开着期间一直挂着(在原位时在屏幕左边外面,看不见),不做动画、也不来回加减:
@@ -31,30 +32,7 @@ export function useSwipeBack(onClose: () => void, blocked: () => boolean = () =>
       easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)',
       fill: 'both',
     })
-    // 每一帧由主线程推进(暂停的动画手动设 currentTime,和相册页缩回封面一样),不交给浏览器自己播:
-    // Safari 开始播一段整页的动画时,会先把页面要露出的范围多画一大圈,网格里几百张同步解码的照片在这一刻一起解码,
-    // 甩一下松手时页面停在原处两三百毫秒才走。手指拖着时(也是主线程每帧改)就没有这个问题
-    a.pause()
-    const t0 = performance.now()
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      window.clearTimeout(fallback)
-      onCloseRef.current()
-    }
-    const step = (now: number) => {
-      if (done) return
-      const t = Math.min(ms, Math.max(0, now - t0))
-      a.currentTime = t
-      if (t >= ms) requestAnimationFrame(finish) // 最后一帧画出来以后再关
-      else requestAnimationFrame(step)
-    }
-    requestAnimationFrame(step)
-    const fallback = window.setTimeout(() => {
-      a.currentTime = ms
-      finish()
-    }, ms + 600) // 页面在后台时 requestAnimationFrame 不跑
+    driveAnimations([a], ms, () => onCloseRef.current()) // 每帧由主线程推进,见 driveAnimations
   }, [onCloseRef])
 
   const exit = useCallback(() => slideOut(0), [slideOut])

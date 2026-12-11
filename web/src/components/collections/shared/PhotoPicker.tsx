@@ -33,6 +33,8 @@ type Props = {
   level?: number
   /** 在查看器等有动画的容器里用 absolute 定位(fixed 会被带变换的祖先影响) */
   contained?: boolean
+  /** pool 还在取(先打开页面,取到再排出来) */
+  loading?: boolean
 }
 
 // 搜索页的排序、是否显示截图每次打开都回到默认,不保存;只记住方形网格(和搜索页一致)
@@ -90,7 +92,7 @@ function Frame({
 /** 选照片:加入相册集(多选)或选相册封面(单选)。
  *  样子和 Library 一样(照片网格,双指捏合换 2 / 4 / 6 栏);点照片打勾;左下角筛选,右下角搜索(都不带 Collections) */
 export default function PhotoPicker(props: Props) {
-  const { single, pool, albumId, lock, initialSelected, onClose, onConfirm, level = 1, contained = false } = props
+  const { single, pool, albumId, lock, initialSelected, onClose, onConfirm, level = 1, contained = false, loading = false } = props
   const [sel, setSel] = useState<Map<string, Item>>(() => new Map((initialSelected ?? []).map((i) => [i.id, i])))
   const ids = useMemo(() => new Set(sel.keys()), [sel])
   // 有预先勾上的(Select Photos 改已有的):一张都没改时右上角的勾是灰的,点不了
@@ -105,22 +107,23 @@ export default function PhotoPicker(props: Props) {
       return next
     })
   const shared = { ids, pick, count: sel.size, changed, firstThumb: [...sel.values()][0]?.thumb, onClose, onConfirm: () => onConfirm([...sel.values()]), level, contained }
-  return pool ? <PoolBody pool={pool} {...shared} /> : <LibraryBody albumId={albumId} lock={lock} {...shared} />
+  return pool ? <PoolBody pool={pool} loading={loading} {...shared} /> : <LibraryBody albumId={albumId} lock={lock} {...shared} />
 }
 
 type BodyProps = { ids: ReadonlySet<string>; pick: (item: Item) => void; count: number; /** 和预先勾上的比有没有改过 */ changed: boolean; firstThumb?: string; onClose: () => void; onConfirm: () => void; level: number; contained: boolean }
 
-function PoolBody({ pool, ids, pick, count, changed, onClose, onConfirm, level, contained }: BodyProps & { pool: Item[] }) {
+function PoolBody({ pool, loading, ids, pick, count, changed, onClose, onConfirm, level, contained }: BodyProps & { pool: Item[]; loading: boolean }) {
   const preview = usePhotoMenu({ variant: 'preview', onPick: pick }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
   return (
     <Frame canConfirm={count > 0 && changed} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained}>
       <PhotoGrid
         items={pool}
+        loading={loading}
         active
         onOpen={pick}
         storageKey="gallery.cols.picker"
         square
-        footer={pool.length === 0 ? <div className="py-24 text-center text-black/50 dark:text-white/50">No Photos</div> : null}
+        footer={pool.length === 0 && !loading ? <div className="py-24 text-center text-black/50 dark:text-white/50">No Photos</div> : null}
         selected={ids}
         onLongPress={preview.onLongPress}
       />

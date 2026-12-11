@@ -191,7 +191,7 @@ Without `PASSCODE` the library is simply public, with no lock screen.
 
 ### Local library
 
-Every photo list (Library, albums, search, people, trips, map…) is queried in the browser, not on the server. Photo metadata lives in SQLite on OPFS (`web/src/lib/db/`), with indexed columns and small tables for albums, people, tags and search terms. The Worker only serves incremental sync (`/api/sync`: what changed since the last revision). Edits go to an outbox and show up immediately; they are layered over the synced data until the server confirms them. With several tabs open, one tab (holding a Web Lock) runs the database worker and the others query it over a BroadcastChannel; when that tab closes, another takes over.
+Every photo list (Library, albums, search, people, trips, map…) is queried in the browser, not on the server. Photo metadata lives in SQLite on OPFS (`web/src/lib/db/`), with indexed columns and small tables for albums, people, tags and search terms. The Worker only serves incremental sync (`/api/sync`: what changed since the last revision). Edits go to an outbox (stored in the same database, shared by all tabs) and show up immediately; they are layered over the synced data until the server confirms them. With several tabs open, one tab (holding a Web Lock) runs the database worker, which also sends the outbox, and the others query it over a BroadcastChannel; when that tab closes, another takes over.
 
 ### The daily pipeline
 
