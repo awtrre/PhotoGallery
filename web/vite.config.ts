@@ -111,7 +111,8 @@ function serviceWorker(): Plugin {
         .sort()
       const list = ['/manifest.webmanifest', '/favicon.svg', '/icons.svg', '/apple-touch-icon.png', '/apple-touch-icon-dark.png', ...files]
       const tpl = readFileSync(fileURLToPath(new URL('./sw-template.js', import.meta.url)), 'utf8')
-      this.emitFile({ type: 'asset', fileName: 'sw.js', source: tpl.replace('__PRECACHE__', JSON.stringify(list)) })
+      // 带上构建时间:每次发布 sw.js 都不一样,浏览器才会装新的(连同新的页面),哪怕只改了 index.html
+      this.emitFile({ type: 'asset', fileName: 'sw.js', source: tpl.replace('__PRECACHE__', JSON.stringify(list)) + `\n// build ${Date.now()}\n` })
     },
   }
 }

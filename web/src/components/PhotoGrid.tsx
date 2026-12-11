@@ -391,7 +391,8 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
     const { lay, items: its } = latest.current
     if (!el || !lay.pos.length) return placedSnap.current
     const top = el.scrollTop
-    if (placedTop.current !== null && Math.abs(top - placedTop.current) <= 0.5) return placedSnap.current
+    // 排好以后还没动过:沿用排的时候用的那份(没有那份 = 当时是从头排的,比如刚打开,就照现在屏幕上的算)
+    if (placedTop.current !== null && Math.abs(top - placedTop.current) <= 0.5 && placedSnap.current) return placedSnap.current
     const { pos, cols: lc, off: lo } = lay
     const visH = Math.max(1, el.clientHeight - gridPad.current.top - gridPad.current.bottom)
     const entry = (i: number) => ({ id: its[i]!.id, time: its[i]!.takenAt, scrY: pos[i].y + pos[i].h / 2 + gridPad.current.top - top, col: (i + lo) % lc })

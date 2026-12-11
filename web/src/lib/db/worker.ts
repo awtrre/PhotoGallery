@@ -56,6 +56,7 @@ function sync(): Promise<void> {
 async function syncOnce() {
   const startedAt = Date.now()
   let changed = false
+  let fromServer = false
   try {
     for (;;) {
       const c = store.cursor()
@@ -63,13 +64,13 @@ async function syncOnce() {
       const res = await fetch(`${BASE}/api/sync?${params}`, { cache: 'no-store' })
       const data = (await res.json().catch(() => null)) as Page | null
       if (!res.ok || !data?.success) throw new Error(`sync ${res.status}`)
-      if (store.applySync(data)) changed = true
+      if (store.applySync(data)) changed = fromServer = true
       if (!data.more) break
     }
     // 在这次同步开始之前就发完的改动,服务器的数据里已经有了:不用再叠
     if (store.syncDone(startedAt)) changed = true
   } finally {
-    if (changed) changedSoon()
+    if (changed) changedSoon(fromServer)
   }
 }
 
@@ -139,12 +140,16 @@ async function pump() {
 /** 智能集合自己选的封面:各标签页问过的照片,张数和封面里一起带上 */
 const owned = new Set<string>()
 let pending = false
-function changedSoon() {
+let pendingSynced = false
+function changedSoon(synced = false) {
+  if (synced) pendingSynced = true
   if (pending) return
   pending = true
   setTimeout(() => {
     pending = false
-    post({ t: 'changed', summary: store.summary([...owned]) })
+    const s = pendingSynced
+    pendingSynced = false
+    post({ t: 'changed', summary: store.summary([...owned]), ...(s ? { synced: true } : {}) })
   }, 0)
 }
 

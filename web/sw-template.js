@@ -1,6 +1,8 @@
 // 断网也能打开 App(构建时由 vite.config.ts 的 serviceWorker 插件填进文件清单,产出 dist/sw.js):
-// - 页面(导航):先问网络,拿到就顺手存一份;断网 / 4 秒没回应时用存着的那份
-// - /assets/ 下的程序文件:文件名带哈希、内容不会变,存着就直接用;新版本装好时清掉旧版本的
+// - 页面(导航):有存着的就直接用,不等网络(网络差时不再白等几秒)。新版本由 install 连同程序文件一起下载好、存进去,
+//   新的 Service Worker 不抢着接管:等 App 完全关掉(没有开着的页面)才换上,下次打开就是新版本。
+//   这样开着的旧页面要用的程序文件(按需加载的那些)不会被中途删掉
+// - /assets/ 下的程序文件:文件名带哈希、内容不会变,存着就直接用;新版本换上时清掉旧版本的
 // - 缩略图:看过就存着,直接用(断网也有);存了超过一天的在后台再取一次,照片改过(旋转等)也能换上新的
 // - 预览图:最近看过的 300 张,同上
 // - 其他(/api/、视频、原图、分析模型)不管,照常走网络
@@ -12,7 +14,6 @@ const THUMBS = 'thumbs'
 const PREVIEWS = 'previews'
 const PREVIEW_MAX = 300
 const STALE_MS = 86_400_000
-const NAV_TIMEOUT_MS = 4000
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -22,7 +23,6 @@ self.addEventListener('install', (e) => {
       await c.addAll(PRECACHE.filter((p) => !have.has(p))) // 带哈希的文件不会变:已经有的不再下载
       const page = await fetch('/', { cache: 'no-store' }).catch(() => null)
       if (page?.ok && !page.redirected) await (await caches.open(PAGE)).put('/', page)
-      await self.skipWaiting()
     })(),
   )
 })
@@ -69,17 +69,14 @@ async function image(req, name, max) {
   return refresh()
 }
 
+/** 单页应用:所有页面都是同一个 index.html。存着就直接用;还没存(install 时没取到)才走网络并存上 */
 async function page(req) {
   const cache = await caches.open(PAGE)
-  const net = fetch(req).then((res) => {
-    // 单页应用:所有页面都是同一个 index.html
-    if (res.ok && !res.redirected && (res.headers.get('content-type') || '').includes('text/html')) cache.put('/', res.clone()).catch(() => {})
-    return res
-  })
   const saved = await cache.match('/')
-  if (!saved) return net
-  const slow = new Promise((r) => setTimeout(() => r(saved), NAV_TIMEOUT_MS))
-  return Promise.race([net.catch(() => saved), slow])
+  if (saved) return saved
+  const res = await fetch(req)
+  if (res.ok && !res.redirected && (res.headers.get('content-type') || '').includes('text/html')) cache.put('/', res.clone()).catch(() => {})
+  return res
 }
 
 self.addEventListener('fetch', (e) => {
@@ -90,7 +87,8 @@ self.addEventListener('fetch', (e) => {
   if (req.mode === 'navigate') return e.respondWith(page(req))
   const p = url.pathname
   if (p.startsWith('/assets/')) {
-    if (/\.(onnx|wasm)$/.test(p)) return // 分析模型很大,自己有缓存
+    // 分析模型很大,自己有缓存;预先存了的 wasm(本地照片库的 sqlite3.wasm)照样从这里取,断网也要能开数据库
+    if (/\.(onnx|wasm)$/.test(p) && !PRECACHE.includes(p)) return
     return e.respondWith(
       caches.open(ASSETS).then(async (c) => {
         const hit = await c.match(req, { ignoreSearch: true })

@@ -3,7 +3,7 @@ import { api } from '../api/client'
 import type { Bucket, Item, TimelineSource } from '../api/types'
 import { useLatest } from './useLatest'
 import { onAlbumAdd, onItemsChanged, onViewed } from '../lib/itemEvents'
-import { timelineHead, warmTimeline } from '../lib/photoStore'
+import { onSynced, timelineHead, warmTimeline } from '../lib/photoStore'
 
 /**
  * 时间线(按位置加载)。
@@ -250,6 +250,7 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
   const release = useCallback((channel: string) => {
     delete wanted.current[channel]
     if (channel === 'viewer' && recentDirty.current) window.setTimeout(() => resortRef.current(), 600) // 等查看器关闭的动画放完
+    else if (channel === 'viewer' && syncDirty.current) window.setTimeout(() => serverChangeRef.current(), 600)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---------- 换列表 ----------
@@ -480,6 +481,42 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
     }
     if (!stRef.current.buckets.length) reload()
   }, [key, reload, schedule])
+
+  // 服务器同步回来了改动(别的设备上传、删除、改了照片):
+  // - 每月张数没变 = 只是照片本身改了(收藏、说明……):屏幕附近的就地换掉,位置一点不动
+  // - 变了 = 重新排一遍(和上传完成后一样):屏幕上的照片留在原位;停在顶部时,新照片补进第一行的空位或在上面多一行
+  // 这个列表的查看器开着时先不动(正在看的照片会在底下挪位置),关掉再来
+  const syncDirty = useRef(false)
+  const serverChange = useCallback(() => {
+    syncDirty.current = false
+    const s = stRef.current
+    const cur = srcRef.current
+    if (!cur || !s.key || s.key !== keyOf(cur) || resetCtl.current) return
+    const my = gen.current
+    void (async () => {
+      const { buckets } = await api.buckets(cur)
+      if (my !== gen.current) return
+      const same = buckets.length === s.buckets.length && buckets.every((b, k) => b.month === s.buckets[k].month && b.count === s.buckets[k].count)
+      if (!same) return reload()
+      for (const [from, to] of Object.values(wanted.current)) {
+        for (let a = Math.max(0, Math.floor(from / BLOCK) * BLOCK); a < Math.min(s.items.length, to); a += BLOCK) {
+          const k = bucketAt(s.starts, a)
+          const { items: got } = await api.slice(cur, s.buckets[k].month, a - s.starts[k], Math.min(BLOCK, s.items.length - a))
+          if (my !== gen.current) return
+          setSt((p) => (p.key === s.key ? { ...p, items: mergeInto(p.items, a, got) } : p))
+        }
+      }
+    })().catch(() => {})
+  }, [reload])
+  const serverChangeRef = useLatest(serverChange)
+  useEffect(
+    () =>
+      onSynced(() => {
+        if (wanted.current.viewer) syncDirty.current = true
+        else serverChangeRef.current()
+      }),
+    [serverChangeRef],
+  )
 
   /** Show in All Photos:下一次换列表时把这张照片放到可视区正中间。条件没变就直接重新取一遍 */
   const focus = useCallback(

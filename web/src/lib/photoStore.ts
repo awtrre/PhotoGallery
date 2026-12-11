@@ -33,9 +33,17 @@ function setSummary(s: Summary) {
   refreshHeadsSoon()
   notify()
 }
+const syncedListeners = new Set<() => void>()
 onDbMessage((m) => {
-  if (m.t === 'changed') setSummary(m.summary)
+  if (m.t !== 'changed') return
+  setSummary(m.summary)
+  if (m.synced) syncedListeners.forEach((f) => f())
 })
+/** 服务器同步回来了改动(别的设备上传、删除、改过的照片):开着的列表在原位更新 */
+export function onSynced(fn: () => void) {
+  syncedListeners.add(fn)
+  return () => void syncedListeners.delete(fn)
+}
 /** 本地库变了(同步回来新数据、叠上 / 去掉改动) */
 export function onStoreChanged(fn: () => void) {
   listeners.add(fn)
