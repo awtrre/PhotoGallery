@@ -8,7 +8,7 @@
 // 改一张照片只重写这一行和它在小表里的几行(writeRow),改动叠加 / 撤销也只重算受影响的那几行。
 // ---------------------------------------------------------------------------
 
-import type { Bucket, Item, Location, TimelineSource } from '../../api/types'
+import type { AlbumSummary, Bucket, Item, Location, Memory, Person, TimelineSource, Trip } from '../../api/types'
 
 export type Rec = Item & {
   rev: number
@@ -27,6 +27,14 @@ export type Groups = { trips: Record<string, string[]>; memories: Record<string,
 /** 发件箱里的一条改动(见 api/outbox);into = 合并人物时并进哪个人(主线程按人物列表算好带过来) */
 export type Op = { id: string; path: string; method: string; json?: unknown; into?: number; /** 哪个标签页放进来的(发完告诉它) */ from?: string }
 export type Cover = { id: string; thumb: string } | null
+/** 搜索页的一条最近搜索 */
+export type Recent = { q: string; thumb: string }
+/** 回忆列表的一项:until = 到这个时间下架(收藏的为 null) */
+export type ShelfMemory = Memory & { until: number | null }
+/** 服务器同步过来的列表(相册、人物、旅行、回忆、最近搜索),见后端 /api/sync 的 lists */
+export type ServerLists = { albums: AlbumSummary[]; people: Person[]; trips: Trip[]; memories: ShelfMemory[]; recents: Recent[] }
+/** 显示的列表 = 服务器的 + 还没确认的最近搜索改动;v = 版本(服务器的变了、改动变了都会变) */
+export type Lists = ServerLists & { v: string }
 export type Summary = {
   /** 全量同步完成过(没完成时张数和封面还不全) */
   full: boolean
@@ -36,6 +44,8 @@ export type Summary = {
   albums: Record<string, { count: number; first: Cover }>
   /** 问到的照片(智能集合自己选的封面还符合条件吗) */
   owned: Record<string, Rec>
+  /** 相册、人物、旅行、回忆的列表和最近搜索(还没同步到过为 null) */
+  lists: Lists | null
 }
 
 /** sqlite-wasm 的 oo1 数据库里用到的那几个方法 */
@@ -147,6 +157,16 @@ const listedIds = (op: Op) => {
 }
 /** 合并人物:从哪些人并进 into */
 const mergedFrom = (op: Op) => (pathOf(op) === '/api/people/merge' && op.into !== undefined ? (bodyOf(op).ids ?? []).filter((x): x is number => typeof x === 'number' && x !== op.into) : [])
+/** 改最近搜索的改动 */
+const recentOp = (op: Op) => pathOf(op) === '/api/search/recents'
+const RECENTS_MAX = 8 // 和后端一样
+function applyRecentOp(list: Recent[], op: Op): Recent[] {
+  if (op.method === 'DELETE') return []
+  const b = (op.json ?? {}) as { q?: string; thumb?: string | null }
+  if (typeof b.q !== 'string') return list
+  const rest = list.filter((r) => r.q !== b.q)
+  return b.thumb ? [{ q: b.q, thumb: b.thumb }, ...rest].slice(0, RECENTS_MAX) : rest
+}
 /** 只改旅行 / 回忆清单的改动 */
 const groupOp = (op: Op) => ['/api/trips/update', '/api/memories/update'].includes(pathOf(op))
 
@@ -467,7 +487,7 @@ export class Store {
   }
 
   // ----- 张数和封面:只重算这次改到的那几项 -----
-  private sum: Omit<Summary, 'owned' | 'full' | 'size'> = { counts: {}, covers: {}, albums: {} }
+  private sum: Omit<Summary, 'owned' | 'full' | 'size' | 'lists'> = { counts: {}, covers: {}, albums: {} }
   private dirty = { all: true, keys: new Set<string>(), albums: new Set<string>() }
   /** 一张照片从 a 变成 b(null = 没有):记下哪些智能集合、哪些相册的张数 / 封面可能变了 */
   private touch(a: Rec | null, b: Rec | null) {
@@ -513,14 +533,15 @@ export class Store {
   }
 
   // ----- 同步(服务器的一页数据) -----
-  /** 同步的进度:rev / id = 取到哪张了,del = 删除记录取到哪了,g = 旅行 / 回忆清单的版本,full = 全量同步完成过 */
+  /** 同步的进度:rev / id = 取到哪张了,del = 删除记录取到哪了,g = 旅行 / 回忆清单的版本,l = 列表的版本,full = 全量同步完成过 */
   cursor() {
-    return this.meta<{ rev: number; id: string; del: number; g: number; full: boolean }>('cursor') ?? { rev: -1, id: '', del: 0, g: 0, full: false }
+    const c = this.meta<{ rev: number; id: string; del: number; g: number; l?: number; full: boolean }>('cursor') ?? { rev: -1, id: '', del: 0, g: 0, full: false }
+    return { ...c, l: c.l ?? 0 }
   }
-  applySync(page: { items: Rec[]; deleted: string[]; more: boolean; del: number; g: number; groups?: Groups }): boolean {
-    if (!page.items.length && !page.deleted.length && !page.groups) {
+  applySync(page: { items: Rec[]; deleted: string[]; more: boolean; del: number; g: number; groups?: Groups; l: number; lists?: ServerLists }): boolean {
+    if (!page.items.length && !page.deleted.length && !page.groups && !page.lists) {
       const c = this.cursor()
-      if (c.full === (c.full || !page.more) && c.del === page.del && c.g === page.g) return false
+      if (c.full === (c.full || !page.more) && c.del === page.del && c.g === page.g && c.l === page.l) return false
     }
     this.tx(() => {
       let size = this.meta<number>('size') ?? 0
@@ -537,9 +558,10 @@ export class Store {
         this.setMeta('groups', page.groups)
         this.writeGroups()
       }
+      if (page.lists) this.setMeta('lists', page.lists)
       const c = this.cursor()
       const last = page.items[page.items.length - 1]
-      this.setMeta('cursor', { rev: last ? last.rev : c.rev, id: last ? last.id : c.id, del: page.del, g: page.g, full: c.full || !page.more })
+      this.setMeta('cursor', { rev: last ? last.rev : c.rev, id: last ? last.id : c.id, del: page.del, g: page.g, l: page.l, full: c.full || !page.more })
       this.setMeta('size', size)
     })
     return true
@@ -574,7 +596,7 @@ export class Store {
       this.recompute(ids)
       if (groupOp(op)) this.writeGroups()
     })
-    return ids.length > 0 || groupOp(op) // 改相册名、固定这类不影响照片的,显示不变
+    return ids.length > 0 || groupOp(op) || recentOp(op) // 改相册名、固定这类不影响照片的,显示不变
   }
   /** 下一条要发的(按放进来的先后) */
   nextToSend(): Op | null {
@@ -741,7 +763,28 @@ export class Store {
       const it = this.itemOf(id)
       if (it) own[id] = it
     }
-    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts: { ...counts }, covers: { ...covers }, albums: { ...albums }, owned: own }
+    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts: { ...counts }, covers: { ...covers }, albums: { ...albums }, owned: own, lists: this.lists() }
+  }
+  /** 显示的列表:服务器的 + 还没确认的最近搜索改动;回忆的封面在本地库里看还在不在、没归档(不在了换成这条回忆里还在的第一张) */
+  lists(): Lists | null {
+    const srv = this.meta<ServerLists>('lists')
+    if (!srv) return null
+    let recents = srv.recents
+    const ops: string[] = []
+    for (const o of this.ops)
+      if (recentOp(o.op)) {
+        ops.push(o.op.id)
+        recents = applyRecentOp(recents, o.op)
+      }
+    const memories = srv.memories.flatMap((m) => {
+      const archived = m.cover ? this.value('SELECT archived FROM photos WHERE id = ?', [m.cover.id]) : 1
+      if (archived === undefined || archived === 0) return [m] // 本地还没有这张(没同步完)时照服务器的
+      const r = this.rows<{ item: string }>('SELECT p.item FROM memory_photos mp CROSS JOIN photos p ON p.id = mp.photo_id WHERE mp.memory_id = ? AND p.archived = 0 ORDER BY p.taken_at LIMIT 1', [m.id])[0]
+      if (!r) return []
+      const it = JSON.parse(r.item) as Rec
+      return [{ ...m, cover: { id: it.id, thumb: it.thumb } }]
+    })
+    return { ...srv, memories, recents, v: `${this.cursor().l}:${ops.join(',')}` }
   }
   /** 地图上的照片:有坐标、没归档的,新的在前 */
   mapItems(limit = -1): (Rec & { lat: number; lon: number })[] {

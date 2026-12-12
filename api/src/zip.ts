@@ -1,11 +1,13 @@
 /// <reference types="@cloudflare/workers-types" />
 
-// 流式读取 ZIP，并逐文件解压、写入暂存区。
-// 非媒体条目使用丢弃解码器消费压缩数据，避免 fflate 把它们全部留在内存中。
-// 输入分片后逐片排空待写队列，避免一次 push 处理过多文件。
-// 注意：单个媒体文件仍会完整缓冲在内存中，受 ZIP_MAX_FILE_BYTES 限制；put 接口本身接收完整 Uint8Array。
+// 流式读取 ZIP(请求体边收边读,一次请求做完),逐文件解压、写入暂存区。
+// - 自己读本地文件头、找每个文件的边界(不用 fflate):
+//   文件头写了压缩后大小的,按大小切;边打包边写的(大小写在文件后面的 data descriptor 里,iOS 快捷指令打的包就是),
+//   用原生 indexOf 跳着找 "PK" 再核对标记和大小。fflate 在这种文件上逐字节比对,8MB 的包要几百毫秒 CPU
+// - Deflate 交给运行时自带的 DecompressionStream(原生代码);Store 原样拿出来
+// - 一个文件解压完、交给 put 存好以后才往下读:内存里同一时刻只有一个完整文件(受 ZIP_MAX_FILE_BYTES 限制)
+// - 非媒体条目只找边界、跳过内容,不解压也不保留
 
-import { Unzip, UnzipInflate, UnzipPassThrough, type UnzipFile } from 'fflate'
 import { CONFIG, cleanRelPath, stagedType } from './media'
 
 /** 文件数或体积超过上限 */
@@ -19,8 +21,6 @@ export class ZipUnsupportedError extends ZipFormatError {}
 
 const mb = (bytes: number) => `${bytes / 1024 / 1024}MB`
 
-// fflate 建议小文件较多时限制单次 push 的输入长度，否则可能触发深层递归。
-const INPUT_CHUNK_BYTES = 16 * 1024
 // 限制非媒体目录项/文件项的数量，防止大量无用条目消耗过多 CPU。
 const ZIP_MAX_ENTRIES = 10_000
 // EOCD 固定 22 字节，ZIP 注释最多 65535 字节。
@@ -28,13 +28,24 @@ const EOCD_MIN_BYTES = 22
 const EOCD_MAX_BYTES = EOCD_MIN_BYTES + 0xffff
 const EOCD_SIGNATURE = [0x50, 0x4b, 0x05, 0x06] as const
 
-type ReadyEntry = { segs: string[]; data: Uint8Array; contentType: string }
-type DataHandler = (err: Error | null, data: Uint8Array | null, final: boolean) => void
+const SIG_LOCAL = 0x04034b50
+const SIG_CENTRAL = 0x02014b50
+const SIG_DESCRIPTOR = 0x08074b50
+const SIG_EOCD = 0x06054b50
+const SIG_EOCD64 = 0x06064b50
+const LOCAL_HEADER_BYTES = 30
+/** 边打包边写的文件:末尾最多这么多字节可能是 data descriptor(ZIP64、带签名 = 4 + 4 + 8 + 8),先不交出去 */
+const HOLD_BACK = 24
+/** 请求体的块攒到这么大再处理:网络给的块可能很碎,一小块一小块地写进解压流很慢 */
+const BATCH_BYTES = 64 * 1024
+
+const u16 = (b: Uint8Array, i: number) => b[i] | (b[i + 1] << 8)
+const u32 = (b: Uint8Array, i: number) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0
+const u64 = (b: Uint8Array, i: number) => u32(b, i) + u32(b, i + 4) * 2 ** 32
 
 function concat(chunks: Uint8Array[], size: number): Uint8Array {
-  // 常见情况下整个文件只有一个输出块，直接复用，避免再复制一份完整文件。
+  // 常见情况下整个文件只有一个块，直接复用，避免再复制一份完整文件。
   if (chunks.length === 1 && chunks[0].length === size) return chunks[0]
-
   const out = new Uint8Array(size)
   let offset = 0
   for (const chunk of chunks) {
@@ -45,39 +56,48 @@ function concat(chunks: Uint8Array[], size: number): Uint8Array {
   return out
 }
 
-/**
- * 用于跳过非媒体条目的解码器。
- * 它只消费压缩输入，不做解压、不缓存压缩块，也不向调用方输出文件内容。
- * compression 值由 ZIP 条目决定，因此在每个被跳过的条目启动前动态注册。
- */
-class DiscardDecoder {
-  static compression: number = 0
-  ondata: DataHandler = () => {}
-
-  constructor(_filename?: string, _compressedSize?: number, _originalSize?: number) {}
-
-  push(_chunk: Uint8Array, final: boolean): void {
-    if (final) this.ondata(null, new Uint8Array(0), true)
-  }
+/** 一个本地文件头 */
+type Entry = {
+  name: string
+  method: number
+  /** 文件头里的压缩后 / 原始大小;边打包边写的(data descriptor)为 null */
+  csize: number | null
+  usize: number | null
+  zip64: boolean
 }
 
-function registerDiscardDecoder(unzip: Unzip, compression: number): void {
-  const Decoder = class extends DiscardDecoder {
-    static override compression = compression
+/** 读一个本地文件头(b[i] 起);字节不够返回 null */
+function readLocalHeader(b: Uint8Array, i: number): { entry: Entry; end: number } | null {
+  if (b.length - i < LOCAL_HEADER_BYTES) return null
+  const flags = u16(b, i + 6)
+  const nameLen = u16(b, i + 26)
+  const extraLen = u16(b, i + 28)
+  const end = i + LOCAL_HEADER_BYTES + nameLen + extraLen
+  if (b.length < end) return null
+  const nameBytes = b.subarray(i + LOCAL_HEADER_BYTES, i + LOCAL_HEADER_BYTES + nameLen)
+  // 第 11 位 = 文件名是 UTF-8;否则按单字节解(和 fflate 一样)
+  const name = flags & 0x800 ? new TextDecoder().decode(nameBytes) : String.fromCharCode(...nameBytes)
+  let csize: number | null = u32(b, i + 18)
+  let usize: number | null = u32(b, i + 22)
+  // ZIP64:大小是 0xffffffff 时,真正的值在扩展字段 0x0001 里(先原始大小、后压缩后大小,只放占位了的那几个)
+  let zip64 = false
+  for (let e = i + LOCAL_HEADER_BYTES + nameLen; e + 4 <= end; ) {
+    const id = u16(b, e)
+    const len = u16(b, e + 2)
+    if (id === 0x0001) {
+      zip64 = true
+      let p = e + 4
+      if (usize === 0xffffffff && p + 8 <= e + 4 + len) (usize = u64(b, p)), (p += 8)
+      if (csize === 0xffffffff && p + 8 <= e + 4 + len) csize = u64(b, p)
+    }
+    e += 4 + len
   }
-  // fflate 的注册表按运行时的 compression 数字索引；TS 无法表达这个动态静态字段。
-  unzip.register(Decoder as Parameters<Unzip['register']>[0])
+  if (flags & 0x8) csize = usize = null // 大小在后面的 data descriptor 里
+  return { entry: { name, method: u16(b, i + 8), csize, usize, zip64 }, end }
 }
 
-function drainIgnoredFile(file: UnzipFile, unzip: Unzip): void {
-  file.ondata = () => {}
-  registerDiscardDecoder(unzip, file.compression)
-  try {
-    file.start()
-  } catch {
-    throw new ZipCorruptError('ZIP 中存在无法跳过的条目，压缩包结构可能已损坏')
-  }
-}
+/** 一个文件的内容往哪里放:媒体收起来(Deflate 先解压),其余的丢掉 */
+type Sink = { push: (data: Uint8Array) => void; end: () => Promise<void> }
 
 /** 维护 ZIP 尾部最多 65557 字节，避免为检查 EOCD 而缓存整个压缩包。 */
 function appendTail(tail: Uint8Array, chunk: Uint8Array): Uint8Array {
@@ -138,207 +158,241 @@ export async function stageZip(
   body: ReadableStream<Uint8Array>,
   put: (segs: string[], data: Uint8Array, contentType: string) => Promise<void>,
 ): Promise<void> {
-  const unzip = new Unzip()
-  unzip.register(UnzipInflate)
-  unzip.register(UnzipPassThrough)
-
-  const state = {
-    failure: null as Error | null,
-    mediaCount: 0,
-    entryCount: 0,
-    totalBytes: 0,
-    totalInputBytes: 0,
-    unfinished: 0,
-  }
-  const ready: ReadyEntry[] = []
+  let mediaCount = 0
+  let entryCount = 0
+  let totalBytes = 0 // 解压后的媒体累计
+  let totalInputBytes = 0
   let tail: Uint8Array = new Uint8Array(0)
 
-  unzip.onfile = (file) => {
-    if (state.failure) return
-
-    if (++state.entryCount > ZIP_MAX_ENTRIES) {
-      state.failure = new ZipLimitError(`压缩包里的文件/目录条目超过 ${ZIP_MAX_ENTRIES} 个上限，请拆成多个压缩包上传`)
-      return
-    }
-
-    // 目录、路径不合法的条目、非媒体文件都必须被消费掉；只是不保留其内容。
-    // 否则 fflate 可能缓存尚未 start() 的压缩块，导致大 ZIP 的内存随非媒体内容增长。
-    if (file.name.endsWith('/')) {
-      drainIgnoredFile(file, unzip)
-      return
-    }
-
-    const segs = cleanRelPath(file.name)
+  /** 开始一个条目:决定它的内容放到哪 */
+  const open = (entry: Entry): Sink | null => {
+    if (++entryCount > ZIP_MAX_ENTRIES) throw new ZipLimitError(`压缩包里的文件/目录条目超过 ${ZIP_MAX_ENTRIES} 个上限，请拆成多个压缩包上传`)
+    if (entry.name.endsWith('/')) return null // 目录
+    const segs = cleanRelPath(entry.name)
     const type = segs && stagedType(segs)
-    if (!segs || !type) {
-      drainIgnoredFile(file, unzip)
-      return
-    }
-
-    if (++state.mediaCount > CONFIG.ZIP_MAX_MEDIA_FILES) {
-      state.failure = new ZipLimitError(`压缩包里的媒体文件超过 ${CONFIG.ZIP_MAX_MEDIA_FILES} 个上限，请拆成多个压缩包上传`)
-      return
-    }
-
+    if (!segs || !type) return null // 路径不合法、不是媒体:跳过
+    if (++mediaCount > CONFIG.ZIP_MAX_MEDIA_FILES) throw new ZipLimitError(`压缩包里的媒体文件超过 ${CONFIG.ZIP_MAX_MEDIA_FILES} 个上限，请拆成多个压缩包上传`)
     // 媒体只支持 ZIP Store(0) 和 Deflate(8)。不要让“未知算法”伪装成损坏文件。
-    if (file.compression !== 0 && file.compression !== 8) {
-      state.failure = new ZipUnsupportedError(
-        `媒体文件“${file.name}”使用了不支持的 ZIP 压缩算法（${file.compression}），请使用 Deflate 或无压缩方式重新打包`,
-      )
-      return
+    if (entry.method !== 0 && entry.method !== 8) {
+      throw new ZipUnsupportedError(`媒体文件“${entry.name}”使用了不支持的 ZIP 压缩算法（${entry.method}），请使用 Deflate 或无压缩方式重新打包`)
     }
-
-    // 头部声明的大小只作为提前拦截提示；真正的限制仍在每个解压输出块上执行。
-    if (file.originalSize !== undefined && file.originalSize > CONFIG.ZIP_MAX_FILE_BYTES) {
-      state.failure = new ZipLimitError(
-        `压缩包里有单个文件超过 ${mb(CONFIG.ZIP_MAX_FILE_BYTES)} 上限，请单独上传或用 r2-drive 同步`,
-      )
-      return
+    // 头部声明的大小只作为提前拦截提示；真正的限制在每个解压输出块上执行。
+    if (entry.usize !== null && entry.usize > CONFIG.ZIP_MAX_FILE_BYTES) {
+      throw new ZipLimitError(`压缩包里有单个文件超过 ${mb(CONFIG.ZIP_MAX_FILE_BYTES)} 上限，请单独上传或用 r2-drive 同步`)
     }
-
-    // 前一个被跳过的条目可能改写了该压缩方法对应的 decoder，媒体启动前恢复真实 decoder。
-    unzip.register(file.compression === 0 ? UnzipPassThrough : UnzipInflate)
 
     const chunks: Uint8Array[] = []
     let size = 0
-    let finished = false
-    state.unfinished++
-
-    const finish = () => {
-      if (finished) return
-      finished = true
-      state.unfinished--
+    let failure: Error | null = null
+    const take = (data: Uint8Array) => {
+      if (failure || !data.length) return
+      size += data.length
+      totalBytes += data.length
+      if (size > CONFIG.ZIP_MAX_FILE_BYTES) failure = new ZipLimitError(`压缩包里有单个文件超过 ${mb(CONFIG.ZIP_MAX_FILE_BYTES)} 上限，请单独上传或用 r2-drive 同步`)
+      else if (totalBytes > CONFIG.ZIP_MAX_UNCOMPRESSED_BYTES) failure = new ZipLimitError(`压缩包解压后的媒体总量超过 ${mb(CONFIG.ZIP_MAX_UNCOMPRESSED_BYTES)} 上限，请拆成多个压缩包上传`)
+      else chunks.push(data)
+    }
+    const finish = async () => {
+      if (failure) throw failure
+      // 对确实提供了原始大小的条目做校验；data descriptor 条目的大小在后面,这里没有。
+      if (entry.usize !== null && size !== entry.usize) throw new ZipCorruptError(`文件“${entry.name}”的实际解压大小与 ZIP 声明不一致`)
+      if (size > 0) await put(segs, concat(chunks, size), type.contentType)
+      chunks.length = 0
     }
 
-    file.ondata = (err, chunk, final) => {
-      if (state.failure) return
+    if (entry.method === 0) return { push: take, end: finish }
 
-      if (err) {
-        state.failure = new ZipCorruptError(`文件“${file.name}”无法解压，压缩包可能已损坏`)
-        file.terminate()
-        return
-      }
-
-      const data = chunk ?? new Uint8Array(0)
-      size += data.length
-      state.totalBytes += data.length
-
-      if (size > CONFIG.ZIP_MAX_FILE_BYTES) {
-        state.failure = new ZipLimitError(
-          `压缩包里有单个文件超过 ${mb(CONFIG.ZIP_MAX_FILE_BYTES)} 上限，请单独上传或用 r2-drive 同步`,
-        )
-      } else if (state.totalBytes > CONFIG.ZIP_MAX_UNCOMPRESSED_BYTES) {
-        state.failure = new ZipLimitError(
-          `压缩包解压后的媒体总量超过 ${mb(CONFIG.ZIP_MAX_UNCOMPRESSED_BYTES)} 上限，请拆成多个压缩包上传`,
-        )
-      }
-
-      if (state.failure) {
-        file.terminate()
-        return
-      }
-
-      if (data.length > 0) chunks.push(data)
-
-      if (final) {
-        finish()
-
-        // 对本地文件头中确实提供了原始大小的条目做校验；流式 data descriptor 条目可能没有此字段。
-        if (file.originalSize !== undefined && size !== file.originalSize) {
-          state.failure = new ZipCorruptError(`文件“${file.name}”的实际解压大小与 ZIP 声明不一致`)
-          chunks.length = 0
+    // Deflate:压缩数据写进原生解压流,解压出来的边读边收
+    const ds = new DecompressionStream('deflate-raw')
+    const writer = ds.writable.getWriter()
+    const reader = ds.readable.getReader()
+    const reading = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        take(value)
+        if (failure) {
+          await reader.cancel().catch(() => {})
           return
         }
-
-        if (size > 0) ready.push({ segs, data: concat(chunks, size), contentType: type.contentType })
-        chunks.length = 0
       }
-    }
-
-    try {
-      file.start()
-    } catch {
-      if (!finished) finish()
-      state.failure = new ZipCorruptError(`文件“${file.name}”无法启动解压，压缩包可能已损坏`)
+    })()
+    reading.catch(() => {}) // 出错在 end() 里报
+    return {
+      // 交进来的是请求体那一块的一段,不会被改写,不用复制
+      push: (data) => void writer.write(data).catch(() => {}),
+      end: async () => {
+        await writer.close().catch(() => {})
+        try {
+          await reading
+        } catch {
+          throw new ZipCorruptError(`文件“${entry.name}”无法解压，压缩包可能已损坏`)
+        }
+        await finish()
+      },
     }
   }
 
-  const drain = async () => {
-    while (ready.length) {
-      const entry = ready.shift()!
-      await put(entry.segs, entry.data, entry.contentType)
-    }
+  // ---- 按顺序切出每个条目 ----
+  // 状态:header = 等下一个文件头;data = 按已知大小读内容;scan = 边打包边写的,找 data descriptor;done = 到中央目录了,后面的不管
+  let mode: 'header' | 'data' | 'scan' | 'done' = 'header'
+  let pending: Uint8Array = new Uint8Array(0) // 上一块没处理完的尾巴(文件头没收齐、可能是 data descriptor 的最后几个字节)
+  let entry: Entry | null = null
+  let sink: Sink | null = null
+  let remaining = 0 // data:还差多少字节
+  let consumed = 0 // scan:这个文件已经读过的压缩数据字节数(和 data descriptor 里的大小核对)
+
+  const feed = (data: Uint8Array) => {
+    if (data.length) sink?.push(data)
+  }
+  const close = async () => {
+    const s = sink
+    sink = null
+    entry = null
+    mode = 'header'
+    await s?.end()
   }
 
-  const push = (chunk: Uint8Array, final = false) => {
-    try {
-      unzip.push(chunk, final)
-    } catch (error) {
-      if (error instanceof ZipLimitError || error instanceof ZipFormatError || error instanceof ZipCorruptError) throw error
-      throw new ZipCorruptError('压缩包无法解压，可能已损坏或不完整')
+  /** 处理收到的一段;最后一段 final = true */
+  const step = async (chunk: Uint8Array, final: boolean) => {
+    const b = pending.length ? concatTwo(pending, chunk) : chunk
+    let i = 0
+    pending = new Uint8Array(0)
+    for (;;) {
+      if (mode === 'done') return
+      if (mode === 'header') {
+        if (b.length - i < 4) break
+        const sig = u32(b, i)
+        if (sig === SIG_CENTRAL || sig === SIG_EOCD || sig === SIG_EOCD64) {
+          mode = 'done'
+          return
+        }
+        if (sig !== SIG_LOCAL) throw new ZipCorruptError('压缩包无法解压，可能已损坏或不完整')
+        const h = readLocalHeader(b, i)
+        if (!h) break
+        i = h.end
+        entry = h.entry
+        sink = open(entry)
+        if (entry.csize === null) {
+          mode = 'scan'
+          consumed = 0
+        } else if (entry.csize === 0) {
+          await close()
+        } else {
+          mode = 'data'
+          remaining = entry.csize
+        }
+        continue
+      }
+      if (mode === 'data') {
+        const n = Math.min(remaining, b.length - i)
+        feed(b.subarray(i, i + n))
+        i += n
+        remaining -= n
+        if (remaining > 0) break
+        await close()
+        continue
+      }
+      // scan:找这个文件的结尾。用 indexOf 跳到每个 0x50('P'),只在这些位置看是不是标记
+      const wide = entry!.zip64
+      let found = -1 // 内容到哪结束
+      let next = -1 // 下一个文件头从哪开始
+      let need = -1 // 有个候选位置但字节还没收齐:从这里开始留着等下一块
+      for (let j = b.indexOf(0x50, i); j >= 0 && j + 4 <= b.length; j = b.indexOf(0x50, j + 1)) {
+        if (b[j + 1] !== 0x4b) continue
+        const sig = u32(b, j)
+        if (sig === SIG_DESCRIPTOR) {
+          // 带签名的 data descriptor:签名、CRC、压缩后大小、原始大小。压缩后大小要正好等于读过的字节数,不然是照片数据里碰巧有这几个字节
+          const len = wide ? 24 : 16
+          if (j + len > b.length) {
+            need = j
+            break
+          }
+          if ((wide ? u64(b, j + 8) : u32(b, j + 8)) === consumed + (j - i)) {
+            found = j
+            next = j + len
+            break
+          }
+        } else if (sig === SIG_LOCAL || sig === SIG_CENTRAL) {
+          // 不带签名的 data descriptor(CRC、压缩后大小、原始大小)紧挨着下一个文件头 / 中央目录
+          const len = wide ? 20 : 12
+          const d = j - len
+          if (d >= i && (wide ? u64(b, d + 4) : u32(b, d + 4)) === consumed + (d - i)) {
+            found = d
+            next = j
+            break
+          }
+        }
+      }
+      if (found >= 0) {
+        feed(b.subarray(i, found))
+        i = next
+        await close()
+        continue
+      }
+      // 没找到:能确定不是结尾的部分先交出去,最后 HOLD_BACK 个字节(可能是 data descriptor 的开头)留到下一块
+      const safe = Math.max(i, Math.min(need >= 0 ? need : b.length, b.length - HOLD_BACK))
+      feed(b.subarray(i, safe))
+      consumed += safe - i
+      i = safe
+      break
     }
-    if (state.failure) throw state.failure
-  }
-
-  // 每个输入片段单独 push 并排空待写队列，防止单次 push 递归处理过多小文件。
-  const processBytes = async (bytes: Uint8Array) => {
-    for (let offset = 0; offset < bytes.length; offset += INPUT_CHUNK_BYTES) {
-      // slice() 让 fflate 和文件块不必因 subarray 而一直引用底层整块上传缓冲区。
-      const part = bytes.subarray(offset, Math.min(offset + INPUT_CHUNK_BYTES, bytes.length)).slice()
-      push(part)
-      await drain()
+    if (final) {
+      // 到中央目录(done)的已经在上面返回了;剩下的必须正好停在两个文件之间
+      if (mode !== 'header' || i < b.length) throw new ZipCorruptError('压缩包不完整，可能上传中断或已损坏')
+      return
     }
+    // 没处理完的留到下一块(复制出来,不拖住整块请求体)
+    if (i < b.length) pending = b.slice(i)
   }
 
   const reader = body.getReader()
-  let signatureBytes = new Uint8Array(2)
-  let signatureLength = 0
-  let signatureChecked = false
-
+  let checked = false
+  let batch: Uint8Array[] = []
+  let batchBytes = 0
+  const flush = async (final: boolean) => {
+    const data = batch.length === 1 ? batch[0] : concat(batch, batchBytes)
+    batch = []
+    batchBytes = 0
+    tail = appendTail(tail, data) // 每批更新一次(每块都更新的话,块很碎时要反复复制最后 64KB)
+    await step(data, final)
+  }
   try {
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
       if (!value || value.length === 0) continue
-
-      state.totalInputBytes += value.length
-      if (state.totalInputBytes > CONFIG.ZIP_MAX_BYTES) {
-        throw new ZipLimitError(`压缩包超过 ${mb(CONFIG.ZIP_MAX_BYTES)} 上限，请拆成多个压缩包上传`)
+      totalInputBytes += value.length
+      if (totalInputBytes > CONFIG.ZIP_MAX_BYTES) throw new ZipLimitError(`压缩包超过 ${mb(CONFIG.ZIP_MAX_BYTES)} 上限，请拆成多个压缩包上传`)
+      if (!checked && totalInputBytes >= 2) {
+        // ReadableStream 的一个 chunk 不保证至少有两个字节:收齐开头两个字节再校验
+        const head = batch.length ? concat([...batch, value], batchBytes + value.length) : value
+        if (head[0] !== 0x50 || head[1] !== 0x4b) throw new ZipFormatError('不是 ZIP 格式，请先把文件夹压缩成 ZIP')
+        checked = true
       }
-      tail = appendTail(tail, value)
-
-      let offset = 0
-      if (!signatureChecked) {
-        while (offset < value.length && signatureLength < 2) {
-          signatureBytes[signatureLength++] = value[offset++]
-        }
-        // ReadableStream 的一个 chunk 不保证至少有两个字节；跨 chunk 收齐签名后再校验。
-        if (signatureLength < 2) continue
-        if (signatureBytes[0] !== 0x50 || signatureBytes[1] !== 0x4b) {
-          throw new ZipFormatError('不是 ZIP 格式，请先把文件夹压缩成 ZIP')
-        }
-        signatureChecked = true
-        await processBytes(signatureBytes)
-      }
-
-      if (offset < value.length) await processBytes(value.subarray(offset))
+      batch.push(value)
+      batchBytes += value.length
+      if (batchBytes >= BATCH_BYTES) await flush(false)
     }
-
-    if (!signatureChecked) throw new ZipFormatError('不是 ZIP 格式，请先把文件夹压缩成 ZIP')
-
-    push(new Uint8Array(0), true)
-    await drain()
-
-    if (state.unfinished > 0) throw new ZipCorruptError('压缩包不完整，可能上传中断或已损坏')
-    if (!hasTerminalEocd(tail, state.totalInputBytes, state.entryCount)) {
+    if (!checked) throw new ZipFormatError('不是 ZIP 格式，请先把文件夹压缩成 ZIP')
+    await flush(true)
+    if (!hasTerminalEocd(tail, totalInputBytes, entryCount)) {
       throw new ZipCorruptError('ZIP 缺少有效的中央目录结束记录，压缩包可能不完整或已损坏')
     }
   } catch (error) {
     await reader.cancel().catch(() => {})
-    throw error
+    if (error instanceof ZipLimitError || error instanceof ZipFormatError || error instanceof ZipCorruptError) throw error
+    throw new ZipCorruptError('压缩包无法解压，可能已损坏或不完整')
   } finally {
     try {
       reader.releaseLock()
     } catch {}
   }
+}
+
+function concatTwo(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length)
+  out.set(a, 0)
+  out.set(b, a.length)
+  return out
 }

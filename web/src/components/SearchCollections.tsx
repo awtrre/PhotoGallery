@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { api } from '../api/client'
-import type { AlbumSummary, Person, Pin } from '../api/types'
-import { readJSON, writeJSON } from '../lib/cache'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import type { AlbumSummary, Pin } from '../api/types'
+import { readJSON } from '../lib/cache'
 import { smartCover, useStoreVersion } from '../lib/photoStore'
 import { useAlbums } from '../hooks/useAlbums'
-import { useHighlights } from '../hooks/useHighlights'
+import { onShelf, useLists } from '../hooks/useLists'
 import AlbumTile, { type OpenFrom } from './collections/albums/AlbumTile'
 import type { TileSize } from './collections/albums/tileSize'
 import { SECTIONS, arrangePills } from './collections/home/sections'
@@ -14,7 +13,7 @@ import ScrollBar from './common/ScrollBar'
 
 /**
  * 搜索页的 Collections:在相册、人物、回忆、旅行、Media Types / Utilities 里按名字找(不分大小写,名字或第二行小字里含这几个字就算)。
- * 数据和 Collections 页同一份(先用本地缓存,再在后台更新),不另外问服务器搜索。
+ * 数据和 Collections 页同一份(随同步存在本地库里),不另外问服务器。
  * Media Types、Utilities 和 Collections 首页一样分两栏,但这里也用封面图(和 Pinned 里固定了它们时的封面一样)。
  * 点一个:交给 onOpen(相册 id / person:id / trip:id / memory:id / pill:名字;from = 封面位置;face = 这张封面)。打开的页面盖在搜索页上面,关掉回到搜索页
  */
@@ -24,18 +23,8 @@ const searchPill = (label: string) => `search:pill:${label}`
 const NO_COVER = new Set(['archive'])
 
 export default function SearchCollections({ q, onOpen, renderCount }: { q: string; onOpen: (id: string, from: OpenFrom | null, face: AlbumSummary) => void; /** 顶上的 "N Results"(和 Library 结果同一行) */ renderCount: (text: string) => ReactNode }) {
-  const { albums } = useAlbums(true, 'modified')
-  const { data: highlights } = useHighlights(true)
-  const [people, setPeople] = useState<Person[]>(() => readJSON<{ people: Person[] }>('people.cache')?.people ?? [])
-  useEffect(() => {
-    api
-      .people()
-      .then((d) => {
-        writeJSON('people.cache', d)
-        setPeople(d.people)
-      })
-      .catch(() => {})
-  }, [])
+  const { albums } = useAlbums(false, 'modified')
+  const lists = useLists() // 人物、旅行、回忆:本地库里存着的(随同步更新),不问服务器
   // Media Types / Utilities 各项的封面:在本地照片库里算(固定过、自己选过封面的用那张,和 Pinned 里一样)
   const v = useStoreVersion()
   const covers = useMemo(() => {
@@ -61,13 +50,13 @@ export default function SearchCollections({ q, onOpen, renderCount }: { q: strin
     }
     return [
       { title: 'Albums', faces: albums.filter((a) => hit(a.name)) },
-      { title: 'People', faces: people.filter((p) => hit(p.name)).map(personFace) },
-      { title: 'Memories', faces: (highlights?.memories ?? []).map(memoryFace).filter((f) => hit(f.name, f.subtitle)) },
-      { title: 'Trips', faces: (highlights?.trips ?? []).filter((t) => t.status === 'trip').map(tripFace).filter((f) => hit(f.name, f.subtitle)) },
+      { title: 'People', faces: (lists?.people ?? []).filter((p) => hit(p.name)).map(personFace) },
+      { title: 'Memories', faces: onShelf(lists?.memories ?? []).map(memoryFace).filter((f) => hit(f.name, f.subtitle)) },
+      { title: 'Trips', faces: (lists?.trips ?? []).filter((t) => t.status === 'trip').map(tripFace).filter((f) => hit(f.name, f.subtitle)) },
       { title: 'Media Types', faces: pillFaces('media') },
       { title: 'Utilities', faces: pillFaces('utilities') },
     ].filter((g) => g.faces.length > 0)
-  }, [q, albums, people, highlights, covers])
+  }, [q, albums, lists, covers])
 
   const total = groups.reduce((n, g) => n + g.faces.length, 0)
 

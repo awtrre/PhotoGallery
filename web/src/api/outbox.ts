@@ -6,10 +6,9 @@
 // - 服务器明确不收(4xx,比如相册已经被删了):这条丢掉,调用方的 catch 收到错误(改回去、提示)
 // - 读接口在发件箱清空之前先等着(见 client.ts 的 request):不会拿到改之前的数据把界面盖回去
 // ---------------------------------------------------------------------------
-import type { Person } from './types'
 import { ApiError } from './error'
 import { notifyAuthRequired } from './auth'
-import { readJSON } from '../lib/cache'
+import { localLists } from '../lib/photoStore'
 import { call, onDbMessage, TAB } from '../lib/db/link'
 import type { Op } from '../lib/db/core'
 
@@ -56,7 +55,7 @@ onDbMessage((m) => {
 function withInto(op: Op): Op {
   if (op.path.split('?')[0] !== '/api/people/merge') return op
   const ids = ((op.json as { ids?: unknown[] } | undefined)?.ids ?? []).filter((x): x is number => typeof x === 'number')
-  const known = (readJSON<{ people: Person[] }>('people.cache')?.people ?? []).filter((p) => ids.includes(p.id))
+  const known = (localLists()?.people ?? []).filter((p) => ids.includes(p.id))
   known.sort((a, b) => Number(b.isMe) - Number(a.isMe) || Number(a.name == null) - Number(b.name == null) || a.id - b.id)
   return known.length && known.length === ids.length ? { ...op, into: known[0].id } : op
 }

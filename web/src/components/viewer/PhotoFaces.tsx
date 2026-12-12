@@ -1,3 +1,4 @@
+import { localLists } from '../../lib/photoStore'
 import { useState, type ReactNode } from 'react'
 import { api } from '../../api/client'
 import type { FaceCrop, Item, PersonCandidate, PhotoFace } from '../../api/types'
@@ -64,13 +65,8 @@ export function usePhotoFaces({ item, faces: given, onChanged, onOpenPerson, say
     if (!f.person) return
     const id = f.person.id
     setEditing({ id, name: f.person.name, cover: null }) // 他的封面取到前是占位底,不先放这张脸再跳成别的
-    api
-      .people()
-      .then((r) => {
-        const cover = r.people.find((x) => x.id === id)?.cover
-        if (cover) setEditing((e) => (e && e.id === id ? { ...e, cover } : e))
-      })
-      .catch(() => {})
+    const cover = localLists()?.people.find((x) => x.id === id)?.cover // 本地库里的人物列表
+    if (cover) setEditing((e) => (e && e.id === id ? { ...e, cover } : e))
   }
   const toNew = (f: PhotoFace) => setCreating({ key: `f${f.id}`, person: null, faces: [f.id], photos: 1, cover: crop(f) })
 

@@ -2,7 +2,7 @@ import { Glass } from 'konsta/react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../../api/client'
 import { geoNear } from '../../lib/photoStore'
-import { patchAlbumEverywhere } from '../../hooks/useAlbums'
+import { patchAlbumEverywhere, useAlbums } from '../../hooks/useAlbums'
 import { broadcastAlbumAdd } from '../../lib/itemEvents'
 import { nearbyPlaces, searchPlaces, type PlaceHit } from '../../api/places'
 import type { AlbumSummary, Item, Location } from '../../api/types'
@@ -300,25 +300,13 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
  * 加完滑下去,onDone 收到一句提示("Added to …")
  */
 export function AddToAlbumSheet({ photos, onDone, onError, onClose }: { photos: Item[]; onDone: (message: string) => void; /** 后台保存失败(面板已经关了) */ onError?: (message: string) => void; onClose: () => void }) {
-  const [albums, setAlbums] = useState<AlbumSummary[] | null>(null)
+  const local = useAlbums(false, 'modified') // 本地库里的相册列表
+  const albums = local.loaded ? local.albums : null
   const [creating, setCreating] = useState(false)
   const [busy, setBusy] = useState(false)
   // 长按出来的封面预览;点它加进去时要用 Sheet 给的 close(滑下去再关)
   const [peek, setPeek] = useState<CtxTarget | null>(null)
   const closeRef = useRef<() => void>(() => {})
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    let alive = true
-    api
-      .albums('modified')
-      .then((r) => alive && setAlbums(r.albums))
-      .catch((e) => alive && (setAlbums([]), setError(errText(e))))
-    return () => {
-      alive = false
-    }
-  }, [])
-
   // 点了就关,在后台存;失败由 onError 提示
   const addTo = (a: AlbumSummary, close: () => void) => {
     if (busy) return
@@ -346,13 +334,12 @@ export function AddToAlbumSheet({ photos, onDone, onError, onClose }: { photos: 
         {(close) => (
           <div className="px-6 pt-3 pb-8">
             {albums === null && <LoadingCenter />}
-            {albums && albums.length === 0 && !error && <p className="py-16 text-center text-[15px] text-neutral-400">No albums yet. Tap + to create one.</p>}
+            {albums && albums.length === 0 && <p className="py-16 text-center text-[15px] text-neutral-400">No albums yet. Tap + to create one.</p>}
             <div className={`grid grid-cols-3 gap-3 ${busy ? 'pointer-events-none opacity-60' : ''}`}>
               {albums?.map((a) => (
                 <PickTile key={a.id} album={a} onTap={() => addTo(a, close)} onLongPress={(info) => ((closeRef.current = close), setPeek({ ...info, album: a }))} />
               ))}
             </div>
-            {error && <p className="mt-4 text-center text-[15px] text-red-500">{error}</p>}
           </div>
         )}
       </Sheet>

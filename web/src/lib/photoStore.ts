@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import type { AlbumSummary, Bucket, Item, MapItem, TimelineSource } from '../api/types'
 import { startOutbox } from '../api/outbox'
 import { isSmart, smartTest, type Cover, type Rec, type Summary } from './db/core'
+export type { Lists, Recent, ShelfMemory } from './db/core'
 import { call, onDbMessage } from './db/link'
 
 // ---------------------------------------------------------------------------
@@ -51,6 +52,9 @@ export function onStoreChanged(fn: () => void) {
 }
 /** 组件里用:本地库每变一次就重画(返回版本号,放进 useMemo 的依赖) */
 export const useStoreVersion = () => useSyncExternalStore(onStoreChanged, () => stamp)
+
+/** 相册、人物、旅行、回忆的列表和最近搜索(本地库里存着的,还没同步到过为 null);组件里用 hooks/useLists */
+export const localLists = () => summary?.lists ?? null
 
 /** 一共多少张(含归档的、视频):同步把 assets 的每一行都带回来,本地库的张数就是服务器上的总数 */
 export const storeSize = () => summary?.size ?? 0

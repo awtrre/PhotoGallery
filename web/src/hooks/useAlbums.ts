@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../api/client'
+import { useCallback, useEffect, useMemo } from 'react'
 import type { AlbumPhotoQuery, AlbumSort, AlbumSummary, Item, PhotoQuery } from '../api/types'
 import type { LibraryOptions } from '../components/FilterMenu'
-import { readJSON, writeJSON } from '../lib/cache'
-import { albumLocal, timeline, useStoreVersion, whenStoreReady } from '../lib/photoStore'
+import { albumLocal, syncStore, timeline, useStoreVersion } from '../lib/photoStore'
+import { useLists, useOverlay, useSyncWhen } from './useLists'
 
 // ---------------------------------------------------------------------------
-// 相册集列表(含封面):先显示本地缓存(内存 + localStorage),再在后台静默更新,所以进页面封面立刻就在,不出现 Loading。
+// 相册集列表:随同步存在本地库里(hooks/useLists),进页面立刻就有,断网也在。
 // 张数和封面(没自己选过封面时)用本地照片库算:加进 / 移出相册、归档马上就变
 // ---------------------------------------------------------------------------
 
@@ -15,79 +14,29 @@ try {
   for (const k of Object.keys(localStorage)) if (k.startsWith('albumItems.v1.')) localStorage.removeItem(k)
 } catch {}
 
-const albumsMem: Partial<Record<AlbumSort, AlbumSummary[]>> = {}
-const readAlbums = (sort: AlbumSort): AlbumSummary[] | null => albumsMem[sort] ?? readJSON<AlbumSummary[]>(`albums.cache.${sort}`)
-const saveAlbums = (sort: AlbumSort, list: AlbumSummary[]) => {
-  albumsMem[sort] = list
-  writeJSON(`albums.cache.${sort}`, list)
-}
-
 const PATCH_EVENT = 'pg:album-patch'
 /** 别的页面(相册里长按 Make Key Photo 等)改了某个相册:所有相册列表先在本地跟着改 */
 export const patchAlbumEverywhere = (id: string, changes: Partial<AlbumSummary>) => window.dispatchEvent(new CustomEvent(PATCH_EVENT, { detail: { id, changes } }))
 
-/** 相册集列表。active 变成 true(切到 Collections)或排序方式变了,都会在后台重新拉一次;有缓存时 loaded 一开始就是 true */
+const EMPTY: AlbumSummary[] = []
+/** 本地库里存的是按最后修改排好的;按名字排时不分英文大小写,同名的新建的在前(和以前后端的排法一样) */
+function sorted(list: AlbumSummary[], sort: AlbumSort): AlbumSummary[] {
+  if (sort !== 'name') return list
+  const key = (a: AlbumSummary) => a.name.toLowerCase()
+  return [...list].sort((x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : y.createdAt - x.createdAt))
+}
+
+/** 相册集列表。active 变成 true(切到 Collections)时同步一次;loaded = 本地库里已经有列表了 */
 export function useAlbums(active: boolean, sort: AlbumSort) {
-  const [albums, setAlbums] = useState<AlbumSummary[]>(() => readAlbums(sort) ?? [])
-  const [loaded, setLoaded] = useState(() => readAlbums(sort) !== null)
-  const [error, setError] = useState<string | null>(null)
-  const alive = useRef(true)
-  const seq = useRef(0) // 只认最后一次请求的结果(连着切排序时,先发的后到不能盖掉后发的)
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
-  }, [])
-
-  const reload = useCallback(async () => {
-    const my = ++seq.current
-    try {
-      const [r] = await Promise.all([api.albums(sort), whenStoreReady()]) // 张数和封面在本地算:等本地库读出来再换,不闪灰
-      if (!alive.current || my !== seq.current) return
-      const list = r.albums.map(albumLocal) // 存算好的版本,下次打开直接有张数和封面
-      saveAlbums(sort, list)
-      setAlbums(list)
-      setError(null)
-    } catch (e) {
-      if (alive.current && my === seq.current) setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      if (alive.current && my === seq.current) setLoaded(true)
-    }
-  }, [sort])
-
-  // 排序换了:有这种排序的缓存就先用它,没有就继续显示现在的列表,等新的回来再换(不闪 Loading)
-  const [prevSort, setPrevSort] = useState(sort)
-  if (sort !== prevSort) {
-    setPrevSort(sort)
-    const c = readAlbums(sort)
-    if (c) setAlbums(c)
-  }
-
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- reload 为 async 请求,仅在 await 后更新 state
-    if (active) void reload()
-  }, [active, reload])
-
-  const remove = useCallback(
-    (id: string) =>
-      setAlbums((prev) => {
-        const next = prev.filter((a) => a.id !== id)
-        saveAlbums(sort, next)
-        return next
-      }),
-    [sort],
-  )
+  const lists = useLists()
+  useSyncWhen(active)
+  const base = useMemo(() => sorted(lists?.albums ?? EMPTY, sort), [lists?.albums, sort])
+  const [albums, update] = useOverlay(base, lists?.v ?? null)
+  /** 改完以后:同步一次,服务器的新列表回来就换上 */
+  const reload = useCallback(() => syncStore().catch(() => {}), [])
+  const remove = useCallback((id: string) => update((l) => l.filter((a) => a.id !== id)), [update])
   /** 只改本地这一项(改名、换封面后先显示,不等后端) */
-  const patch = useCallback(
-    (id: string, changes: Partial<AlbumSummary>) =>
-      setAlbums((prev) => {
-        const next = prev.map((a) => (a.id === id ? { ...a, ...changes } : a))
-        saveAlbums(sort, next)
-        return next
-      }),
-    [sort],
-  )
+  const patch = useCallback((id: string, changes: Partial<AlbumSummary>) => update((l) => l.map((a) => (a.id === id ? { ...a, ...changes } : a))), [update])
   useEffect(() => {
     const on = (e: Event) => {
       const { id, changes } = (e as CustomEvent<{ id: string; changes: Partial<AlbumSummary> }>).detail
@@ -98,7 +47,7 @@ export function useAlbums(active: boolean, sort: AlbumSort) {
   }, [patch])
   const v = useStoreVersion()
   const shown = useMemo(() => albums.map(albumLocal), [albums, v]) // eslint-disable-line react-hooks/exhaustive-deps -- v:本地库变了就重算
-  return { albums: shown, loaded, error, reload, remove, patch }
+  return { albums: shown, loaded: lists !== null, error: null as string | null, reload, remove, patch }
 }
 
 /** 把菜单里的排序 / 筛选 / 显示选项换成相册接口的参数。

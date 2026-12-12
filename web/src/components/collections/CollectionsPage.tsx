@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Glass } from 'konsta/react'
 import Header from '../common/Header'
 import ScrollBar from '../common/ScrollBar'
@@ -9,7 +9,7 @@ import { flagChanges } from '../../lib/flags'
 import { broadcastAlbumAdd, broadcastItems } from '../../lib/itemEvents'
 import type { AlbumSort, AlbumSummary, Item, Memory, Person, Trip } from '../../api/types'
 import { useAlbums } from '../../hooks/useAlbums'
-import { readJSON, writeJSON } from '../../lib/cache'
+import { localLists, syncStore } from '../../lib/photoStore'
 import PillButton from '../common/PillButton'
 import { usePins } from '../../hooks/usePins'
 import type { Pin } from '../../api/types'
@@ -21,6 +21,7 @@ import { PILL_PIN, PIN_ALBUM, SMART, albumPinned, insertPin, isSmart, pinFace, p
 import type { PickItems } from './pinned/CollectionsPicker'
 import { dayFace, memoryFace, personFace, tripFace } from './faces'
 import { useHighlights } from '../../hooks/useHighlights'
+import { usePeople } from '../../hooks/usePeople'
 import PhotoViewer from '../viewer/PhotoViewer'
 import type { PhotoGridHandle, TileRect } from '../PhotoGrid'
 import { usePhotoMenu } from '../photoMenu/usePhotoMenu'
@@ -360,19 +361,8 @@ export default function CollectionsPage({
     ...(longPress ? [pinRow(`memory:${m.id}`)] : []), // Pin / Unpin 只在长按封面的菜单里有,回忆页的三个点里没有
   ]
   // People(第 6 节,6.9):封面是浏览器从预览图里按人脸框裁的一块;点进去是有他的脸的照片
-  // 和相册列表、Featured / Recent Days 一样:先显示本地缓存(封面地址也在里面,图在浏览器缓存里),再在后台静默更新
-  const [peopleData, setPeopleRaw] = useState<{ people: Person[] } | null>(() => readJSON<{ people: Person[] }>('people.cache'))
-  const setPeopleData = useCallback((v: { people: Person[] } | null | ((d: { people: Person[] } | null) => { people: Person[] } | null)) => {
-    setPeopleRaw((d) => {
-      const next = typeof v === 'function' ? v(d) : v
-      if (next) writeJSON('people.cache', next)
-      return next
-    })
-  }, [])
-  const reloadPeople = useCallback(() => api.people().then(setPeopleData).catch(() => {}), [setPeopleData])
-  useEffect(() => {
-    if (active) void reloadPeople()
-  }, [active, reloadPeople])
+  // 和相册列表一样随同步存在本地库里(hooks/useLists);改了先在本地改,服务器的新列表同步回来就换上
+  const { data: peopleData, update: setPeopleData, reload: reloadPeople } = usePeople(active)
   const [showPeople, setShowPeople] = useState(false)
   const [addingPeople, setAddingPeople] = useState(false) // People 页右上角 +
   // 查看器里改了人物(起名、归人……):重新取一次,People 里马上看到
@@ -419,14 +409,7 @@ export default function CollectionsPage({
       setSpecial({ key: id, album: { ...personFace(p), id: 'person' }, lock: { query: { person: p.id } }, tile: id })
     }
     if (personOf(id)) go(peopleList)
-    else
-      void api
-        .people()
-        .then((d) => {
-          setPeopleData(d)
-          go(d.people)
-        })
-        .catch(() => {})
+    else void syncStore().then(() => go(localLists()?.people ?? [])) // 本地还没有这个人(刚建的):同步一次再找
   }
   const [namingPerson, setNamingPerson] = useState<Person | null>(null)
   /** 改一个人:先在本地改(名字、可见性马上变),再发请求,最后按后端的重新取 */

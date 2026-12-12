@@ -2,13 +2,12 @@
   "name": "api",
   "type": "module",
   "scripts": {
-  "dev": "wrangler dev",
-  "deploy": "npm --prefix ../web run build && wrangler deploy --minify",
-  "cf-typegen": "wrangler types --env-interface CloudflareBindings"
+    "dev": "wrangler dev",
+    "deploy": "npm --prefix ../web run build && wrangler deploy --minify",
+    "cf-typegen": "wrangler types --env-interface CloudflareBindings"
   },
   "dependencies": {
     "exifr": "^7.1.3",
-    "fflate": "^0.8.3",
     "hono": "^4.13.13"
   },
   "devDependencies": {

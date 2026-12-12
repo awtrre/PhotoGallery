@@ -1,3 +1,4 @@
+import { useLists } from '../../../hooks/useLists'
 import { personFace } from '../faces'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Glass } from 'konsta/react'
@@ -232,17 +233,8 @@ export function NewPersonSheet({ candidate, onSave, onClose, level = 2, autoFocu
 
 /** Add to Person(和 Add to Album 一样):三列 People 里的人,名字写在封面上,点一个就归给他;右上角 +(onNew)新建人物。crop 是这张脸(现在不显示) */
 export function PersonPickSheet({ exclude, onPick, onNew, onClose, level = 1, blocked = false }: { crop?: FaceCrop; exclude?: number; onPick: (person: Person) => void; onNew?: () => void; onClose: () => void; level?: number; /** 上面又打开了一层(新建人物)时不能往下拉关 */ blocked?: boolean }) {
-  const [people, setPeople] = useState<Person[] | null>(null)
-  useEffect(() => {
-    let live = true
-    api
-      .people()
-      .then((r) => live && setPeople(r.people.filter((p) => p.id !== exclude)))
-      .catch(() => live && setPeople([]))
-    return () => {
-      live = false
-    }
-  }, [exclude])
+  const lists = useLists() // 本地库里的人物列表
+  const people = useMemo(() => lists?.people.filter((p) => p.id !== exclude) ?? null, [lists?.people, exclude])  
   // 长按封面浮起来放大(和 Add to Album 一样),点浮起来的封面 = 归给他;要用 PersonSheet 给的 dismiss 滑下去
   const [peek, setPeek] = useState<CtxTarget | null>(null)
   const closeRef = useRef<() => void>(() => {})

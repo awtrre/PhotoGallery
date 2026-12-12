@@ -5,7 +5,9 @@ import FilterMenu, { type LibraryOptions } from './FilterMenu'
 import { useTimeline, useViewerList } from '../hooks/useTimeline'
 import { useLibraryOptions, buildQuery } from '../hooks/useLibraryOptions'
 import { useTagSuggestions } from '../lib/tagSuggest'
-import { timelineFirst } from '../lib/photoStore'
+import { localLists, timelineFirst } from '../lib/photoStore'
+import { useLists } from '../hooks/useLists'
+import { api } from '../api/client'
 import type { AlbumSummary, Item, TimelineSource } from '../api/types'
 import PhotoViewer from './viewer/PhotoViewer'
 import { usePhotoMenu } from './photoMenu/usePhotoMenu'
@@ -19,28 +21,20 @@ import { BAR_BOTTOM, BAR_X, KB_DOCK, ViewportLayer } from './common/KeyboardSafe
 
 export type SearchScope = 'photos' | 'collections'
 
-type Recent = { q: string; thumb: string }
-
-const RECENTS_KEY = 'search-recents'
-const MAX_RECENTS = 8
+// 最近搜索存在服务器上(多台设备一样),随同步存在本地库里(hooks/useLists);记一条 / 清空走发件箱,本地马上就变
 // 搜索页的排序、是否显示截图每次打开都回到默认,不保存;只记住方形网格
 
-/** 只保留有封面的记录:搜不到照片的关键词不进 Recents(旧数据里没封面的也一并清掉) */
-function loadRecents(): Recent[] {
+/** 以前最近搜索只存在这台设备的 localStorage 里:搬到服务器上(旧的先发,顺序不变),然后删掉 */
+const OLD_RECENTS_KEY = 'search-recents'
+function moveOldRecents() {
   try {
-    const v = JSON.parse(localStorage.getItem(RECENTS_KEY) ?? '[]')
-    if (!Array.isArray(v)) return []
-    return v.filter((x): x is Recent => !!x && typeof x.q === 'string' && typeof x.thumb === 'string' && x.thumb !== '')
-  } catch {
-    return []
-  }
-}
-function saveRecents(list: Recent[]) {
-  try {
-    localStorage.setItem(RECENTS_KEY, JSON.stringify(list))
-  } catch {
-    /* 隐私模式下可能不可用,忽略 */
-  }
+    const raw = localStorage.getItem(OLD_RECENTS_KEY)
+    if (raw === null) return
+    localStorage.removeItem(OLD_RECENTS_KEY)
+    const v = JSON.parse(raw) as unknown
+    if (!Array.isArray(v)) return
+    for (const x of [...v].reverse()) if (x && typeof x.q === 'string' && typeof x.thumb === 'string' && x.thumb) void api.recentSet(x.q, x.thumb).catch(() => {})
+  } catch {}
 }
 
 // 布局常量:安全区 + 标题行 56 + 分段控件 52 + 结果数 40 + 渐变 8
@@ -202,7 +196,8 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
   const [scope, setScope] = useState<SearchScope>('photos')
   const [input, setInput] = useState('')
   const [q, setQ] = useState('')
-  const [recents, setRecents] = useState<Recent[]>(loadRecents)
+  const recents = useLists()?.recents ?? []
+  useEffect(moveOldRecents, [])
   const [focused, setFocused] = useState(false)
   const [settled, setSettled] = useState('') // 停止输入一会儿之后的输入内容,联想只看它
   const inputRef = useRef<HTMLInputElement>(null)
@@ -261,7 +256,7 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
 
   // 记一条最近搜索:封面优先用搜索结果里已经拿到的第一张(covers 缓存),不再为了封面把同一个搜索再查一遍;
   // 没有缓存(搜索结果为空或还没回来就关闭)才查一次,查不到照片就不记(已有的同名记录也移除)。
-  // 直接读写 localStorage,这样页面已经关掉了请求回来也能写完。
+  // 走发件箱,页面已经关掉了也能写完。
   const covers = useRef(new Map<string, string | null>())
   // 当前筛选下已确认没有结果的关键词:不记,也不动已有的同名记录
   const emptyFor = useRef<string | null>(null)
@@ -272,10 +267,9 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
     if (!text || emptyFor.current === text) return
     const filtered = opts.collection !== null || opts.types.length > 0 || opts.notInAlbum || !opts.showScreenshots
     const apply = (thumb: string | null) => {
-      const rest = loadRecents().filter((r) => r.q !== text)
-      const next = thumb ? [{ q: text, thumb }, ...rest].slice(0, MAX_RECENTS) : rest
-      saveRecents(next)
-      setRecents(next)
+      const cur = localLists()?.recents ?? []
+      if (thumb ? cur[0]?.q === text && cur[0].thumb === thumb : !cur.some((r) => r.q === text)) return // 已经是这样了,不再发
+      void api.recentSet(text, thumb).catch(() => {})
     }
     const hit = covers.current.get(text)
     if (hit !== undefined) return apply(hit)
@@ -294,10 +288,7 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
     covers.current.set(text, thumb)
     remember(text)
   }
-  const clearRecents = () => {
-    setRecents([])
-    saveRecents([])
-  }
+  const clearRecents = () => void api.recentsClear().catch(() => {})
   // 关闭:点叉或者从左往右滑,页面往右滑出去之后才真正关掉;查看器、菜单开着时不响应右滑
   const swipe = useSwipeBack(
     () => {

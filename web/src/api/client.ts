@@ -2,7 +2,7 @@ import { notifyAuthRequired } from './auth'
 import { enqueue, outboxIdle, writeSeq, wroteRecently } from './outbox'
 import { storeSize, syncStore, timeline, whenStoreReady } from '../lib/photoStore'
 import { broadcastViewed } from '../lib/itemEvents'
-import type { AlbumList, Highlights, Item, TimelineSource, AlbumSort, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
+import type { Highlights, Item, TimelineSource, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -104,7 +104,6 @@ export const api = {
   memoryUpdate: (id: string, patch: { hide?: true; fewer?: true; exclude?: string[]; favorite?: boolean; cover?: string }) => queued<{ success: boolean }>('/api/memories/update', 'POST', { id, ...patch }),
   tripUpdate: (id: string, patch: { status?: 'trip' | 'hidden'; title?: string; exclude?: string[]; cover?: string }) => queued<{ updated: number }>('/api/trips/update', 'POST', { id, ...patch }),
   /** People(第 6 节) */
-  people: () => request<{ people: Person[] }>('/api/people'),
   personUpdate: (id: number, patch: { name?: string | null; visibility?: Person['visibility']; isMe?: true; coverAsset?: string }) => queued<object>('/api/people/update', 'POST', { id, ...patch }),
   peopleMerge: (ids: number[]) => queued<{ into: number }>('/api/people/merge', 'POST', { ids }),
   personRemove: (id: number, what: { assets?: string[]; faces?: number[] }) => queued<object>('/api/people/remove', 'POST', { id, ...what }),
@@ -122,6 +121,9 @@ export const api = {
   personReview: (id: number, yes: number[], no: number[]) => queued<object>('/api/people/review', 'POST', { id, yes, no }),
   featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
   highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
+  /** 记一条最近搜索(thumb = 封面);thumb 为 null = 去掉这条 */
+  recentSet: (q: string, thumb: string | null) => queued<object>('/api/search/recents', 'PUT', { q, thumb }),
+  recentsClear: () => queued<object>('/api/search/recents', 'DELETE'),
   /** 照片分析(见 analysis/):进度、待分析的照片、上报结果 */
   // 服务器只回分析过多少张(读一行计数);总数用本地照片库的张数,不用服务器数全库
   analysisStatus: async () => {
@@ -161,7 +163,6 @@ export const api = {
 
   // ---------- 相册集 ----------
   /** 相册集列表;sort:modified(默认,最后修改时间从新到旧)或 name */
-  albums: (sort: AlbumSort = 'modified') => request<AlbumList>(`/api/albums${qs({ sort })}`),
   /** 新建相册集,可同时放入照片(超过 100 张的部分分批加)。不放照片就别传 ids:后端不收空数组 */
   createAlbum: async (name: string, ids: string[] = []) => {
     const [first = [], ...rest] = chunk(ids, IDS_PER_CALL)

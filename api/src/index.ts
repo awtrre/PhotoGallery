@@ -171,10 +171,11 @@ app.get('/api/sync', async (c) => {
   const id = c.req.query('id') ?? ''
   const del = Number(c.req.query('del') ?? 0)
   const g = Number(c.req.query('g') ?? 0)
-  if (!Number.isInteger(rev) || !Number.isInteger(del) || !Number.isInteger(g)) return c.json({ success: false, error: '参数不合法' }, 400)
+  const l = Number(c.req.query('l') ?? 0)
+  if (!Number.isInteger(rev) || !Number.isInteger(del) || !Number.isInteger(g) || !Number.isInteger(l)) return c.json({ success: false, error: '参数不合法' }, 400)
   const db = c.env.photogallery_d1
   try {
-    const [rows, gone, seq, gseq] = await db.batch([
+    const [rows, gone, seq, gseq, lseq] = await db.batch([
       db
         .prepare(
           `SELECT ${ASSET_COLUMNS}, rev, flagged_at, selfie,
@@ -191,6 +192,7 @@ app.get('/api/sync', async (c) => {
       db.prepare('SELECT id, seq FROM sync_deleted WHERE seq > ?1 ORDER BY seq LIMIT 5000').bind(del),
       db.prepare('SELECT seq FROM sync_seq WHERE id = 1'),
       db.prepare('SELECT seq FROM sync_groups WHERE id = 1'),
+      db.prepare('SELECT seq FROM sync_lists WHERE id = 1'),
     ])
     type SyncRow = AssetRow & { rev: number; flagged_at: number | null; selfie: number; doc_kinds: string | null; albums: string | null; people: string | null; featured_at: number | null; tags: string | null; viewed_at: number | null; geo_lat: number | null; geo_lon: number | null }
     const list = rows.results as SyncRow[]
@@ -228,6 +230,12 @@ app.get('/api/sync', async (c) => {
         memories: Object.fromEntries((mems.results as { id: string; asset_ids: string; excluded: string }[]).map((m) => [m.id, [json<string[]>(m.asset_ids, []), json<string[]>(m.excluded, [])]])),
       }
     }
+    // 相册、人物、旅行、回忆的列表和最近搜索:版本(sync_lists.seq)和前端的不一样就整份带上
+    const lNow = (lseq.results[0] as { seq: number } | undefined)?.seq ?? 0
+    const lists = lNow !== l ? await (async () => {
+      const [albums, people, trips, memories, recents] = await Promise.all([albumList(db), peopleList(db), tripList(db), memoryList(db), recentList(db)])
+      return { albums, people, trips, memories, recents }
+    })() : undefined
     c.header('Cache-Control', 'no-store')
     return c.json({
       success: true,
@@ -238,6 +246,8 @@ app.get('/api/sync', async (c) => {
       seq: (seq.results[0] as { seq: number } | undefined)?.seq ?? 0,
       g: gNow,
       ...(groups ? { groups } : {}),
+      l: lNow,
+      ...(lists ? { lists } : {}),
     })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
@@ -2039,8 +2049,10 @@ const faceCrop = (r: { asset_id: string; x: number; y: number; w: number; h: num
 })
 
 /** People 页 / 栏:过显示门槛的人(6.4 第 4 步;"我"总显示),隐藏的不给。顺序:"我"、收藏的、按排名,少显示的最后 */
-app.get('/api/people', async (c) => {
-  const db = c.env.photogallery_d1
+app.get('/api/people', async (c) => c.json({ success: true, people: await peopleList(c.env.photogallery_d1) }))
+
+/** People 列表(也随同步发给前端的本地库,见 /api/sync 的 lists):隐藏的、没照片的、没过显示门槛的不在里面 */
+async function peopleList(db: D1Database) {
   const rows = (
     await db
       .prepare(
@@ -2054,11 +2066,8 @@ app.get('/api/people', async (c) => {
   ).results
   // 6.4 第 5 步:没命名的人还要自己像自己(杂项簇不显示)
   const shown = rows.filter((r) => personShown({ isMe: !!r.is_me, name: r.name, visibility: r.visibility, kept: !!r.kept, groups: r.group_count ?? 0, ownDays: r.own_days, exemplars: unpackVecs(r.exemplars) }))
-  return c.json({
-    success: true,
-    people: shown.map((r) => ({ id: r.id, name: r.name, isMe: !!r.is_me, visibility: r.visibility, count: r.count, cover: r.asset_id ? faceCrop(r as Parameters<typeof faceCrop>[0]) : null })),
-  })
-})
+  return shown.map((r) => ({ id: r.id, name: r.name, isMe: !!r.is_me, visibility: r.visibility, count: r.count, cover: r.asset_id ? faceCrop(r as Parameters<typeof faceCrop>[0]) : null }))
+}
 
 /** Review Photos 保存(6.5)。body: { id, yes?: 脸 id[](归他,标 src = user), no?: 脸 id[](不是他:记进 face_rejects,归他的放掉,对他的建议去掉) } */
 app.post('/api/people/review', async (c) => {
@@ -2873,30 +2882,23 @@ const ALBUM_SORTS = ['modified', 'name']
 app.get('/api/albums', async (c) => {
   const sort = c.req.query('sort') ?? 'modified'
   if (!ALBUM_SORTS.includes(sort)) return c.json({ success: false, error: 'sort 不合法' }, 400)
-  const orderBy = sort === 'name' ? 'al.name COLLATE NOCASE ASC, al.created_at DESC, al.id' : 'al.updated_at DESC, al.created_at DESC, al.id'
   try {
-    const db = c.env.photogallery_d1
-    const [albumRes] = await db.batch([
-      db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at, (SELECT id FROM assets WHERE id = al.cover_asset_id) AS own
-        FROM albums al ORDER BY ${orderBy}`),
-    ])
-    const albums = albumRes.results as { id: string; name: string; created_at: number; updated_at: number; own: string | null }[]
-    return c.json({
-      success: true,
-      albums: albums.map((r) => ({
-        id: r.id,
-        name: r.name,
-        count: 0,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-        cover: coverOf(r.own),
-        ...(r.own ? { own: true } : {}), // 自己选过的封面;张数和默认封面前端在本地照片库里算
-      })),
-    })
+    const albums = await albumList(c.env.photogallery_d1)
+    if (sort === 'name') albums.sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base' }) || y.createdAt - x.createdAt)
+    return c.json({ success: true, albums })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
 })
+
+/** 相册集列表,最后修改的在前(也随同步发给前端的本地库)。张数和默认封面前端在本地照片库里算;own = 自己选过的封面 */
+async function albumList(db: D1Database) {
+  const { results } = await db
+    .prepare(`SELECT al.id, al.name, al.created_at, al.updated_at, (SELECT id FROM assets WHERE id = al.cover_asset_id) AS own
+      FROM albums al ORDER BY al.updated_at DESC, al.created_at DESC, al.id`)
+    .all<{ id: string; name: string; created_at: number; updated_at: number; own: string | null }>()
+  return results.map((r) => ({ id: r.id, name: r.name, count: 0, createdAt: r.created_at, updatedAt: r.updated_at, cover: coverOf(r.own), ...(r.own ? { own: true } : {}) }))
+}
 
 // 新建相册集,可同时放入照片。body: { name, ids? }
 app.post('/api/albums', async (c) => {
@@ -3117,34 +3119,81 @@ app.get('/api/collections/highlights', async (c) => {
   const today = Number.isInteger(todayRaw) && Math.abs(todayRaw - todayDay()) <= 2 ? todayRaw : todayDay()
   const lo = (today - 29) * DAY_MS + DAY_START_MS
   try {
-    const [feat, rows, tags, tripRows, memRows] = await db.batch([
+    const [feat, rows, tags] = await db.batch([
       db.prepare(`SELECT ${ASSET_COLUMNS} FROM (SELECT asset_id, added_at FROM featured WHERE removed = 0 ORDER BY added_at DESC LIMIT 30) f CROSS JOIN assets ON assets.id = f.asset_id WHERE +archived = 0 ORDER BY f.added_at DESC LIMIT 12`),
       db.prepare(DAY_ROWS_SQL).bind(lo, CONFIG.ANALYSIS_CLIP_MODEL, Number.MAX_SAFE_INTEGER),
       db.prepare(DAY_TAGS_SQL).bind(lo, Number.MAX_SAFE_INTEGER),
-      // 旅行中就出现(9.4),之后随新照片更新
-      db.prepare(`SELECT id, start_day, end_day, status, title, photo_count, cover_id, ongoing FROM trips WHERE status != 'hidden' ORDER BY start_day DESC`),
-      // 在架的回忆(上架不满 30 天,收藏的一直在,取消固定的从取消时起再留 30 天),新上的在前。封面被归档 / 删掉了换成还在的第一张
-      db
-        .prepare(`SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, ${MEMORY_SHOWN_COVER} AS cover
-          FROM memories m WHERE m.status = 'shown' AND (m.shown_at > ?1 OR m.favorite = 1 OR m.unpinned_at > ?1) ORDER BY m.shown_at DESC`)
-        .bind(Date.now() - M.SHELF_DAYS * DAY_MS),
     ])
-    type TripRow = { id: string; start_day: number; end_day: number; status: string; title: string | null; photo_count: number; cover_id: string | null; ongoing: number }
-    // 同一个地方去过几次(标题重名):标题后面带上年月,"成都 · 2024年7月"
-    const titleUses = new Map<string, number>()
-    for (const t of tripRows.results as TripRow[]) if (t.title && t.status === 'trip') titleUses.set(t.title, (titleUses.get(t.title) ?? 0) + 1)
-    const withMonth = (t: TripRow) => tripTitle(t.title, t.title ? (titleUses.get(t.title) ?? 0) : 0, t.start_day)
-    const trips = (tripRows.results as TripRow[]).map((t) => ({ id: t.id, start: t.start_day, end: t.end_day, status: t.status, title: withMonth(t), count: t.photo_count, cover: t.cover_id ? coverOf(t.cover_id) : null, ongoing: t.ongoing === 1 }))
     const days = dayCards(rows.results as DayRow[], tags.results as { asset_id: string; tag: string }[], today)
     c.header('Cache-Control', 'private, max-age=60')
-    type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; cover: string | null }
-    const memories = (memRows.results as MemRow[]).filter((m) => m.cover).map((m) => ({ id: m.id, type: m.type, title: m.title, subtitle: m.subtitle, start: m.start_day, end: m.end_day, favorite: m.favorite === 1, cover: coverOf(m.cover) }))
-    return c.json({ success: true, today, featured: (feat.results as AssetRow[]).map(toItem), days, trips, memories })
+    // 旅行、回忆的列表随同步存在前端的本地库里(见 /api/sync 的 lists),这里不再带
+    return c.json({ success: true, today, featured: (feat.results as AssetRow[]).map(toItem), days })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
 })
 
+
+/** 旅行列表,新的在前(随同步发给前端的本地库)。旅行中就出现(9.4),之后随新照片更新 */
+async function tripList(db: D1Database) {
+  type TripRow = { id: string; start_day: number; end_day: number; status: string; title: string | null; photo_count: number; cover_id: string | null; ongoing: number }
+  const { results } = await db.prepare(`SELECT id, start_day, end_day, status, title, photo_count, cover_id, ongoing FROM trips WHERE status != 'hidden' ORDER BY start_day DESC`).all<TripRow>()
+  // 同一个地方去过几次(标题重名):标题后面带上年月,"成都 · 2024年7月"
+  const titleUses = new Map<string, number>()
+  for (const t of results) if (t.title && t.status === 'trip') titleUses.set(t.title, (titleUses.get(t.title) ?? 0) + 1)
+  return results.map((t) => ({ id: t.id, start: t.start_day, end: t.end_day, status: t.status, title: tripTitle(t.title, t.title ? (titleUses.get(t.title) ?? 0) : 0, t.start_day), count: t.photo_count, cover: coverOf(t.cover_id), ongoing: t.ongoing === 1 }))
+}
+
+/** 在架的回忆(上架不满 30 天,收藏的一直在,取消固定的从取消时起再留 30 天),新上的在前(随同步发给前端的本地库)。
+ *  until = 到这个时间下架(收藏的为 null):前端按时间自己去掉,不用等服务器。封面是自己选的那张,前端在本地库里看它还在不在、没归档 */
+async function memoryList(db: D1Database) {
+  const shelf = M.SHELF_DAYS * DAY_MS
+  type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; shown_at: number | null; unpinned_at: number | null; cover: string | null }
+  const { results } = await db
+    .prepare(`SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, m.shown_at, m.unpinned_at, ${MEMORY_SHOWN_COVER} AS cover
+      FROM memories m WHERE m.status = 'shown' AND (m.shown_at > ?1 OR m.favorite = 1 OR m.unpinned_at > ?1) ORDER BY m.shown_at DESC`)
+    .bind(Date.now() - shelf)
+    .all<MemRow>()
+  return results.map((m) => ({
+    id: m.id,
+    type: m.type,
+    title: m.title,
+    subtitle: m.subtitle,
+    start: m.start_day,
+    end: m.end_day,
+    favorite: m.favorite === 1,
+    cover: coverOf(m.cover),
+    until: m.favorite === 1 ? null : Math.max(m.shown_at ?? 0, m.unpinned_at ?? 0) + shelf,
+  }))
+}
+
+/** 搜索页的最近搜索,最新的在前 */
+const RECENTS_MAX = 8
+async function recentList(db: D1Database) {
+  const { results } = await db.prepare('SELECT q, thumb FROM search_recents ORDER BY at DESC LIMIT ?1').bind(RECENTS_MAX).all<{ q: string; thumb: string }>()
+  return results
+}
+
+// 记一条最近搜索(搜到了照片才记,前端判断)。body: { q, thumb }:thumb 为 null = 去掉这条
+app.put('/api/search/recents', async (c) => {
+  const body = await readJson(c)
+  const q = typeof body?.q === 'string' ? body.q.trim().slice(0, 200) : ''
+  const thumb = body?.thumb
+  if (!q || (thumb !== null && (typeof thumb !== 'string' || !thumb || thumb.length > 1000))) return c.json({ success: false, error: '需要 q 和 thumb' }, 400)
+  const db = c.env.photogallery_d1
+  if (thumb === null) await db.prepare('DELETE FROM search_recents WHERE q = ?1').bind(q).run()
+  else
+    await db.batch([
+      db.prepare('INSERT INTO search_recents (q, thumb, at) VALUES (?1, ?2, ?3) ON CONFLICT (q) DO UPDATE SET thumb = excluded.thumb, at = excluded.at').bind(q, thumb, Date.now()),
+      db.prepare('DELETE FROM search_recents WHERE q NOT IN (SELECT q FROM search_recents ORDER BY at DESC LIMIT ?1)').bind(RECENTS_MAX),
+    ])
+  return c.json({ success: true })
+})
+// 清空最近搜索
+app.delete('/api/search/recents', async (c) => {
+  await c.env.photogallery_d1.prepare('DELETE FROM search_recents').run()
+  return c.json({ success: true })
+})
 
 /** 当前固定的集合,按顺序。固定入口:{ id, cover };相册集:{ id: 'album:…', album: 和 /api/albums 里一样的一项 }(相册集已经不在的跳过);
  *  一个人 / 一次旅行 / 一条回忆:{ id, person | trip | memory: 和 People、Trips、Memories 里一样的一项 }。
