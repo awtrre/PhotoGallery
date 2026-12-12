@@ -53,6 +53,17 @@ function sync(): Promise<void> {
   })()
   return syncing
 }
+/** 删掉的照片、换了新图的照片:旧的缩略图 / 预览图从浏览器缓存里删掉(缓存由 sw.js 存,见 sw-template.js) */
+async function dropCached(urls: string[]) {
+  if (!urls.length || typeof caches === 'undefined') return
+  try {
+    const all = await Promise.all(['thumbs', 'previews'].map((n) => caches.open(n)))
+    for (const u of urls) {
+      const url = new URL(u, self.location.origin).href
+      for (const c of all) await c.delete(url)
+    }
+  } catch {} // 隐私模式等拿不到 Cache API
+}
 async function syncOnce() {
   const startedAt = Date.now()
   let changed = false
@@ -70,6 +81,7 @@ async function syncOnce() {
     // 在这次同步开始之前就发完的改动,服务器的数据里已经有了:不用再叠
     if (store.syncDone(startedAt)) changed = true
   } finally {
+    void dropCached(store.takeStale())
     if (changed) changedSoon(fromServer)
   }
 }

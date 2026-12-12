@@ -565,6 +565,15 @@ export class Store {
     const c = this.meta<{ rev: number; id: string; del: number; l?: number; full: boolean }>('cursor') ?? { rev: -1, id: '', del: 0, full: false }
     return { rev: c.rev, id: c.id, del: c.del, l: c.l ?? 0, full: c.full }
   }
+  /** 用不到的小图地址(照片删了,或换了新图):由 Worker 从浏览器缓存里删掉,见 takeStale */
+  private stale: string[] = []
+  takeStale(): string[] {
+    return this.stale.splice(0)
+  }
+  private dropImages(old: Rec | null, now?: Rec) {
+    if (!old) return
+    for (const k of ['thumb', 'preview'] as const) if (old[k] && old[k] !== now?.[k]) this.stale.push(old[k])
+  }
   applySync(page: { items: Rec[]; deleted: string[]; more: boolean; del: number; l: number; lists?: SyncLists }): boolean {
     if (!page.items.length && !page.deleted.length && !page.lists) {
       const c = this.cursor()
@@ -573,11 +582,14 @@ export class Store {
     this.tx(() => {
       let size = this.meta<number>('size') ?? 0
       for (const r of page.items) {
-        if (this.value('SELECT 1 FROM photos WHERE id = ?', [r.id]) === undefined) size++
+        const old = this.itemOf(r.id)
+        if (!old) size++
+        this.dropImages(old, r)
         this.writeRow(this.shown(r), JSON.stringify(r))
       }
       for (const id of page.deleted)
         if (this.value('SELECT 1 FROM photos WHERE id = ?', [id]) !== undefined) {
+          this.dropImages(this.itemOf(id))
           this.deleteRow(id)
           size--
         }
