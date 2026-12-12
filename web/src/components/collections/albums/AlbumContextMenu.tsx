@@ -7,6 +7,7 @@ import { AlbumFace, type LongPressInfo, type OpenFrom } from './AlbumTile'
 import { MenuDivider, MenuRow } from '../shared/Overlays'
 import { EditSquareIcon, PinIcon, PlusIcon, TrashIcon, UnpinIcon } from '../../icons'
 import { PREVIEW_BOTTOM, PREVIEW_GAP, PREVIEW_TOP, centerPreview, previewEdges, useHideOrigin, usePreviewEnter } from '../../common/previewLayout'
+import { tapProps } from '../../common/tap'
 
 /** pill:长按的是 Media Types / Utilities 的长条,浮起来的是长条本身(图标 + 名字),不是封面 */
 export type CtxTarget = LongPressInfo & { album: AlbumSummary; pill?: ReactNode }
@@ -122,7 +123,7 @@ export default function AlbumContextMenu({
   return (
     <>
     {/* 背景只是稍微暗一点(像 iOS 的上下文菜单),不模糊。在标题栏 / 标签栏(z-30)下面;点它(包括点标题栏、标签栏的位置)关掉 */}
-    <div className="fixed inset-0 select-none" style={{ zIndex: z?.[0] ?? 28, WebkitTouchCallout: 'none' }} onClick={close} onContextMenu={(e) => e.preventDefault()}>
+    <div className="fixed inset-0 select-none" style={{ zIndex: z?.[0] ?? 28, WebkitTouchCallout: 'none' }} {...tapProps(close)} onContextMenu={(e) => e.preventDefault()}>
       <div className={`absolute inset-0 bg-black/20 transition-opacity duration-200 dark:bg-black/35 ${on ? 'opacity-100' : 'opacity-0'}`} />
     </div>
     {/* 浮起来的封面和菜单:起步时在标题栏 / 标签栏下面,离开它们的范围才升上来(见 chrome.ts、usePreviewEnter)。

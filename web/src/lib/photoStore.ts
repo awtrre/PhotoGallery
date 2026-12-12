@@ -84,10 +84,12 @@ export function syncStore(): Promise<void> {
   lastSync = Date.now()
   return call('sync')
 }
-let soon: number | undefined
-const syncSoon = (ms = 600) => {
-  window.clearTimeout(soon)
-  soon = window.setTimeout(() => void syncStore().catch(() => {}), ms)
+/** 刷新的规则(全站统一):打开一个页面、回到前台、网络恢复时,在后台同步一次;10 秒内同步过就不再发
+ *  (来回切页面、切 App 不会一直发请求)。同步回来的改动,开着的列表在原位更新(onSynced) */
+const REFRESH_GAP = 10_000
+export function refreshStore() {
+  if (Date.now() - lastSync < REFRESH_GAP) return
+  void syncStore().catch(() => {})
 }
 
 let started = false
@@ -105,10 +107,9 @@ export function startStore() {
   startOutbox()
   void whenStoreReady().catch(() => {})
   void syncStore().catch(() => {})
-  window.addEventListener('online', () => syncSoon(0))
-  // 回到前台:刚同步过(30 秒内)就不再同步,来回切 App 不会一直发请求
+  window.addEventListener('online', refreshStore)
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && Date.now() - lastSync > 30_000) syncSoon(0)
+    if (document.visibilityState === 'visible') refreshStore()
   })
 }
 

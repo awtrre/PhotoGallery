@@ -161,7 +161,8 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
   return (
     <>
     {/* 背景只是稍微暗一点,不模糊。在标题栏 / 标签栏(z-30)下面,它们不跟着变暗;点它(包括点标题栏、标签栏的位置)关掉 */}
-    <div className="fixed inset-0 z-[28] select-none" style={{ WebkitTouchCallout: 'none' }} onClick={close} onContextMenu={(e) => e.preventDefault()}>
+    {/* 手指抬起就关(tapProps):刚弹出来的层 iOS 有时不补 click,第一下点了没反应 */}
+    <div className="fixed inset-0 z-[28] select-none" style={{ WebkitTouchCallout: 'none' }} {...tapProps(close)} onContextMenu={(e) => e.preventDefault()}>
       <div className={`absolute inset-0 bg-black/20 transition-opacity duration-200 dark:bg-black/35 ${on ? 'opacity-100' : 'opacity-0'}`} />
     </div>
     {/* 浮起来的照片和菜单:起步时在标题栏 / 标签栏下面,飞出它们的范围才升上来(见 chrome.ts、usePreviewEnter) */}
@@ -228,10 +229,10 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
                   <div className="flex">
                     <TopButton icon={<Share size={26} />} label="Share" onClick={run(actions.share)} />
                     <TopButton icon={<HeartIcon size={26} filled={item.favorite} />} label={item.favorite ? 'Unfavorite' : 'Favorite'} onClick={() => {
-                      // 收藏不用等照片缩回去再做:点下去就改(格子、别的列表马上跟着变),缩回去的照片上也马上有 / 没有小爱心
+                      // 缩回去的照片上马上有 / 没有小爱心;真正改等照片缩回格子再做(和别的按钮一样):
+                      // 在 Favorites 里取消收藏时先缩回去,这张再消失、后面的往前补,不会一边缩一边挤
                       setFav(!item.favorite)
-                      actions.favorite()
-                      close()
+                      run(actions.favorite)()
                     }} />
                     <TopButton icon={<ArchiveIcon size={26} />} label={item.archived ? 'Unarchive' : 'Archive'} danger={!item.archived} onClick={run(actions.archive)} />
                   </div>

@@ -3,7 +3,7 @@ import { api } from '../api/client'
 import type { Bucket, Item, TimelineSource } from '../api/types'
 import { useLatest } from './useLatest'
 import { onAlbumAdd, onItemsChanged, onViewed } from '../lib/itemEvents'
-import { onSynced, timelineHead, warmTimeline } from '../lib/photoStore'
+import { onSynced, refreshStore, timelineHead, warmTimeline } from '../lib/photoStore'
 
 /**
  * 时间线(按位置加载)。
@@ -509,6 +509,10 @@ export function useTimeline(src: TimelineSource | null, { snapshot, follow }: { 
     })().catch(() => {})
   }, [reload])
   const serverChangeRef = useLatest(serverChange)
+  // 打开一个照片列表(Library、相册、Favorites、Archive、人物、旅行、搜索……):后台刷新一次(规则见 refreshStore)
+  useEffect(() => {
+    if (key) refreshStore()
+  }, [key])
   useEffect(
     () =>
       onSynced(() => {

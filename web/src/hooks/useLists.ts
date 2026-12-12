@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { localLists, syncStore, useStoreVersion, type Lists, type ShelfMemory } from '../lib/photoStore'
+import { localLists, refreshStore, useStoreVersion, type Lists, type ShelfMemory } from '../lib/photoStore'
 
 // ---------------------------------------------------------------------------
 // 相册、人物、旅行、回忆的列表和最近搜索都随同步存在本地库里(见 lib/db/core.ts 的 lists),这里读。
@@ -17,10 +17,10 @@ export function useLists(): Lists | null {
   return localLists()
 }
 
-/** 页面打开(active 变成 true)时同步一次:服务器上后台算出来的变化(新的旅行、回忆、人物)也能看到 */
+/** 页面打开(active 变成 true)时后台刷新一次(规则见 refreshStore) */
 export function useSyncWhen(active: boolean) {
   useEffect(() => {
-    if (active) void syncStore().catch(() => {})
+    if (active) refreshStore()
   }, [active])
 }
 
