@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react'
 import type { AlbumSummary, Bucket, Item, MapItem, TimelineSource } from '../api/types'
 import { startOutbox } from '../api/outbox'
 import { isSmart, smartTest, type Cover, type Rec, type Summary } from './db/core'
-export type { Lists, Recent, ShelfMemory } from './db/core'
+export type { Lists, PinRef, Recent, ShelfMemory } from './db/core'
 import { call, onDbMessage } from './db/link'
 
 // ---------------------------------------------------------------------------
@@ -30,6 +30,7 @@ const notify = () => {
 }
 function setSummary(s: Summary) {
   summary = s
+  highlights = { featured: s.featured, days: s.days, today: s.today, pinDays: s.pinDays }
   dataVersion++
   refreshHeadsSoon()
   notify()
@@ -55,6 +56,10 @@ export const useStoreVersion = () => useSyncExternalStore(onStoreChanged, () => 
 
 /** 相册、人物、旅行、回忆的列表和最近搜索(本地库里存着的,还没同步到过为 null);组件里用 hooks/useLists */
 export const localLists = () => summary?.lists ?? null
+
+/** Featured Photos、Recent Days、固定的某一天(本地库里算的,还没读出来为 null) */
+export const localHighlights = () => highlights
+let highlights: Pick<Summary, 'featured' | 'days' | 'today' | 'pinDays'> | null = null
 
 /** 一共多少张(含归档的、视频):同步把 assets 的每一行都带回来,本地库的张数就是服务器上的总数 */
 export const storeSize = () => summary?.size ?? 0

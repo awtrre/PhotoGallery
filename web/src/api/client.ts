@@ -2,7 +2,7 @@ import { notifyAuthRequired } from './auth'
 import { enqueue, outboxIdle, writeSeq, wroteRecently } from './outbox'
 import { storeSize, syncStore, timeline, whenStoreReady } from '../lib/photoStore'
 import { broadcastViewed } from '../lib/itemEvents'
-import type { Highlights, Item, TimelineSource, Location, Pin, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
+import type { Item, TimelineSource, Location, PhotoDetail, UploadBegin, UploadCommit, UploadPart, Person, PersonFace, PersonCandidate } from './types'
 
 // 生产环境前端和 API 在同一个 Worker 里,用相对路径即可;开发时由 vite 代理转发
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -120,7 +120,6 @@ export const api = {
   personCreate: (body: { person?: number; faces?: number[]; assets: string[]; name?: string; cover?: string }) => request<{ person: number }>('/api/people/create', { method: 'POST', json: body }),
   personReview: (id: number, yes: number[], no: number[]) => queued<object>('/api/people/review', 'POST', { id, yes, no }),
   featuredRemove: (ids: string[]) => Promise.all(chunk(ids, IDS_PER_CALL).map((part) => queued<{ removed: number }>('/api/featured/remove', 'POST', { ids: part }))),
-  highlights: (today: number) => request<Highlights>(`/api/collections/highlights${qs({ today })}`),
   /** 记一条最近搜索(thumb = 封面);thumb 为 null = 去掉这条 */
   recentSet: (q: string, thumb: string | null) => queued<object>('/api/search/recents', 'PUT', { q, thumb }),
   recentsClear: () => queued<object>('/api/search/recents', 'DELETE'),
@@ -193,11 +192,10 @@ export const api = {
   /** 只传要改的项 */
   setCollectionsLayout: (patch: { order?: string[]; size?: string }) => queued<{ success: true }>('/api/collections/layout', 'PUT', patch),
   /** Collections 页 Pinned 里固定的集合(按顺序) */
-  pins: () => request<{ pins: Pin[] }>('/api/pins'),
   /** 整体替换固定的集合(增、删、排序);返回新的列表 */
-  setPins: (ids: string[]) => queued<{ pins: Pin[] }>('/api/pins', 'PUT', { ids }),
+  setPins: (ids: string[]) => queued<object>('/api/pins', 'PUT', { ids }),
   /** 智能集合的封面;assetId 传 null 恢复默认(最新的一张) */
-  pinCover: (id: string, assetId: string | null) => queued<{ pins: Pin[] }>('/api/pins/cover', 'PUT', { id, assetId }),
+  pinCover: (id: string, assetId: string | null) => queued<object>('/api/pins/cover', 'PUT', { id, assetId }),
 
   // ---------- 时间线:全在本地照片库里算(见 lib/photoStore),后端只负责同步数据 ----------
   /** 每个月多少张,按当前排序方向排好 */

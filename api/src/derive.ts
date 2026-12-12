@@ -107,7 +107,7 @@ export type DAsset = {
 }
 
 /** group_id:近重复组(连拍)= 组里第一张的 id;is_rep:每组的代表,精选和回忆每组最多用一张 */
-export type DerivedRow = { asset_id: string; moment_id: string; day: number; group_id: string; is_rep: 0 | 1; place_inferred: string | null; photo_score: number | null; eligible: 0 | 1; parts: string | null; uniq: number | null }
+export type DerivedRow = { asset_id: string; moment_id: string; day: number; group_id: string; is_rep: 0 | 1; place_inferred: string | null; photo_score: number | null; eligible: 0 | 1; uniq: number | null }
 export type MomentRow = {
   id: string
   day: number
@@ -542,7 +542,7 @@ export function deriveDays(assets: DAsset[], ctx: DeriveContext): DeriveResult {
         cen: raw && centered(raw, mu),
         fresh: true,
       })
-      for (const m of members) derived.set(m.id, { asset_id: m.id, moment_id: id, day, ...groupInfo.get(m.id)!, place_inferred: inferred.get(m.id) ?? null, photo_score: null, eligible: eligible.has(m.id) ? 1 : 0, parts: null, uniq: null })
+      for (const m of members) derived.set(m.id, { asset_id: m.id, moment_id: id, day, ...groupInfo.get(m.id)!, place_inferred: inferred.get(m.id) ?? null, photo_score: null, eligible: eligible.has(m.id) ? 1 : 0, uniq: null })
     }
   }
 
@@ -620,7 +620,6 @@ export function deriveDays(assets: DAsset[], ctx: DeriveContext): DeriveResult {
       tech: a.sharp !== null ? tech(a) : 0.5, // 技术质量:不加权,乘在最后(拍糊了整体打折)
     }
     row.photo_score = r3(photoScore(parts)) // 权重和质量折扣见 5.5(weights.ts)
-    row.parts = JSON.stringify(Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, r3(v)])))
     if (row.uniq !== null) row.uniq = Math.round(row.uniq * 1e5) / 1e5
   }
 

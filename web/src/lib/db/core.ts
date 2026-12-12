@@ -8,7 +8,8 @@
 // 改一张照片只重写这一行和它在小表里的几行(writeRow),改动叠加 / 撤销也只重算受影响的那几行。
 // ---------------------------------------------------------------------------
 
-import type { AlbumSummary, Bucket, Item, Location, Memory, Person, TimelineSource, Trip } from '../../api/types'
+import type { AlbumSummary, Bucket, Day, Item, Location, Memory, Person, TimelineSource, Trip } from '../../api/types'
+import { logicalToday } from '../format'
 
 export type Rec = Item & {
   rev: number
@@ -21,6 +22,10 @@ export type Rec = Item & {
   tags: string[] // 标签(搜索)
   viewedAt: number | null // 最后在查看器里看的时间(Recently Viewed)
   geo: [number, number] | null // [纬度, 经度](地图)
+  // 派生结果(Recent Days):pick = 参与精选的每组代表(还没派生过为 null),score = 照片分,placeInferred = 没有地点时借来的
+  pick?: boolean | null
+  score?: number | null
+  placeInferred?: Location | null
 }
 /** 旅行移出的照片;回忆 id → [选的照片, 移出的照片] */
 export type Groups = { trips: Record<string, string[]>; memories: Record<string, [string[], string[]]> }
@@ -32,7 +37,11 @@ export type Recent = { q: string; thumb: string }
 /** 回忆列表的一项:until = 到这个时间下架(收藏的为 null) */
 export type ShelfMemory = Memory & { until: number | null }
 /** 服务器同步过来的列表(相册、人物、旅行、回忆、最近搜索),见后端 /api/sync 的 lists */
-export type ServerLists = { albums: AlbumSummary[]; people: Person[]; trips: Trip[]; memories: ShelfMemory[]; recents: Recent[] }
+/** 固定的一项:id 和自己选的封面(智能集合) */
+export type PinRef = { id: string; own: string | null }
+export type ServerLists = { albums: AlbumSummary[]; people: Person[]; trips: Trip[]; memories: ShelfMemory[]; recents: Recent[]; pins: PinRef[] }
+/** 同步带回来的一整份:列表 + 旅行 / 回忆清单(清单写进本地库的小表,不放进 Lists) */
+export type SyncLists = ServerLists & { groups: Groups }
 /** 显示的列表 = 服务器的 + 还没确认的最近搜索改动;v = 版本(服务器的变了、改动变了都会变) */
 export type Lists = ServerLists & { v: string }
 export type Summary = {
@@ -44,8 +53,15 @@ export type Summary = {
   albums: Record<string, { count: number; first: Cover }>
   /** 问到的照片(智能集合自己选的封面还符合条件吗) */
   owned: Record<string, Rec>
-  /** 相册、人物、旅行、回忆的列表和最近搜索(还没同步到过为 null) */
+  /** 相册、人物、旅行、回忆、固定的集合的列表和最近搜索(还没同步到过为 null) */
   lists: Lists | null
+  /** Featured Photos(精选里最新的 12 张) */
+  featured: Rec[]
+  /** Recent Days:最近 30 天里有可看照片的天,新的在前;today = 按哪天算的 */
+  days: Day[]
+  today: number
+  /** 固定在 Pinned 里的某一天(不管多久以前) */
+  pinDays: Record<string, Day>
 }
 
 /** sqlite-wasm 的 oo1 数据库里用到的那几个方法 */
@@ -53,6 +69,7 @@ type Stmt = { bind(v: unknown[]): Stmt; step(): boolean; get(o: object): Record<
 export type Db = { prepare(sql: string): Stmt; exec(sql: string): unknown }
 
 export const SCHEMA_VERSION = 1 // 表结构变了就加一:本地库清空重新同步
+const FIELDS_VERSION = 3 // 服务器同步的字段变了就加一:重新取一遍所有照片和列表(本地库和发件箱不清)
 const DAY_MS = 86_400_000
 const DAY_START_MS = 4 * 3_600_000
 const SCREENSHOT = '截图'
@@ -157,8 +174,14 @@ const listedIds = (op: Op) => {
 }
 /** 合并人物:从哪些人并进 into */
 const mergedFrom = (op: Op) => (pathOf(op) === '/api/people/merge' && op.into !== undefined ? (bodyOf(op).ids ?? []).filter((x): x is number => typeof x === 'number' && x !== op.into) : [])
-/** 改最近搜索的改动 */
-const recentOp = (op: Op) => pathOf(op) === '/api/search/recents'
+/** 改最近搜索、固定的集合的改动(只影响列表,不影响照片) */
+const recentOp = (op: Op) => ['/api/search/recents', '/api/pins', '/api/pins/cover'].includes(pathOf(op))
+function applyPinOp(list: PinRef[], op: Op): PinRef[] {
+  const b = (op.json ?? {}) as { ids?: unknown[]; id?: string; assetId?: string | null }
+  if (pathOf(op) === '/api/pins/cover') return list.map((p) => (p.id === b.id ? { ...p, own: b.assetId ?? null } : p))
+  const own = new Map(list.map((p) => [p.id, p.own]))
+  return (b.ids ?? []).filter((x): x is string => typeof x === 'string').map((id) => ({ id, own: own.get(id) ?? null }))
+}
 const RECENTS_MAX = 8 // 和后端一样
 function applyRecentOp(list: Recent[], op: Op): Recent[] {
   if (op.method === 'DELETE') return []
@@ -371,6 +394,10 @@ export class Store {
     // 处理完的改动(发完同步回来了、或者服务器不收)记 7 天:同一条又被放进来(标签页交接时重发的)不会再发一遍
     this.db.exec('CREATE TABLE IF NOT EXISTS done_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID')
     this.ops = this.rows<{ op: string; at: number; sent_at: number | null }>('SELECT op, at, sent_at FROM pending_ops ORDER BY seq').map((r) => ({ op: JSON.parse(r.op) as Op, at: r.at, sentAt: r.sent_at }))
+    if ((this.meta<number>('fields') ?? 1) < FIELDS_VERSION) {
+      this.setMeta('cursor', { ...this.cursor(), rev: -1, id: '', l: 0 })
+      this.setMeta('fields', FIELDS_VERSION)
+    }
   }
 
   // ----- SQL 小工具(语句编译一次反复用) -----
@@ -487,7 +514,7 @@ export class Store {
   }
 
   // ----- 张数和封面:只重算这次改到的那几项 -----
-  private sum: Omit<Summary, 'owned' | 'full' | 'size' | 'lists'> = { counts: {}, covers: {}, albums: {} }
+  private sum: Pick<Summary, 'counts' | 'covers' | 'albums'> = { counts: {}, covers: {}, albums: {} }
   private dirty = { all: true, keys: new Set<string>(), albums: new Set<string>() }
   /** 一张照片从 a 变成 b(null = 没有):记下哪些智能集合、哪些相册的张数 / 封面可能变了 */
   private touch(a: Rec | null, b: Rec | null) {
@@ -533,15 +560,15 @@ export class Store {
   }
 
   // ----- 同步(服务器的一页数据) -----
-  /** 同步的进度:rev / id = 取到哪张了,del = 删除记录取到哪了,g = 旅行 / 回忆清单的版本,l = 列表的版本,full = 全量同步完成过 */
+  /** 同步的进度:rev / id = 取到哪张了,del = 删除记录取到哪了,l = 列表(含旅行 / 回忆清单)的版本,full = 全量同步完成过 */
   cursor() {
-    const c = this.meta<{ rev: number; id: string; del: number; g: number; l?: number; full: boolean }>('cursor') ?? { rev: -1, id: '', del: 0, g: 0, full: false }
-    return { ...c, l: c.l ?? 0 }
+    const c = this.meta<{ rev: number; id: string; del: number; l?: number; full: boolean }>('cursor') ?? { rev: -1, id: '', del: 0, full: false }
+    return { rev: c.rev, id: c.id, del: c.del, l: c.l ?? 0, full: c.full }
   }
-  applySync(page: { items: Rec[]; deleted: string[]; more: boolean; del: number; g: number; groups?: Groups; l: number; lists?: ServerLists }): boolean {
-    if (!page.items.length && !page.deleted.length && !page.groups && !page.lists) {
+  applySync(page: { items: Rec[]; deleted: string[]; more: boolean; del: number; l: number; lists?: SyncLists }): boolean {
+    if (!page.items.length && !page.deleted.length && !page.lists) {
       const c = this.cursor()
-      if (c.full === (c.full || !page.more) && c.del === page.del && c.g === page.g && c.l === page.l) return false
+      if (c.full === (c.full || !page.more) && c.del === page.del && c.l === page.l) return false
     }
     this.tx(() => {
       let size = this.meta<number>('size') ?? 0
@@ -554,14 +581,17 @@ export class Store {
           this.deleteRow(id)
           size--
         }
-      if (page.groups) {
-        this.setMeta('groups', page.groups)
-        this.writeGroups()
+      if (page.lists) {
+        const { groups, ...lists } = page.lists
+        this.setMeta('lists', lists)
+        if (groups) {
+          this.setMeta('groups', groups)
+          this.writeGroups()
+        }
       }
-      if (page.lists) this.setMeta('lists', page.lists)
       const c = this.cursor()
       const last = page.items[page.items.length - 1]
-      this.setMeta('cursor', { rev: last ? last.rev : c.rev, id: last ? last.id : c.id, del: page.del, g: page.g, l: page.l, full: c.full || !page.more })
+      this.setMeta('cursor', { rev: last ? last.rev : c.rev, id: last ? last.id : c.id, del: page.del, l: page.l, full: c.full || !page.more })
       this.setMeta('size', size)
     })
     return true
@@ -763,18 +793,21 @@ export class Store {
       const it = this.itemOf(id)
       if (it) own[id] = it
     }
-    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts: { ...counts }, covers: { ...covers }, albums: { ...albums }, owned: own, lists: this.lists() }
+    const lists = this.lists()
+    return { full: this.cursor().full, size: this.meta<number>('size') ?? 0, counts: { ...counts }, covers: { ...covers }, albums: { ...albums }, owned: own, lists, ...this.highlights(lists?.pins ?? []) }
   }
   /** 显示的列表:服务器的 + 还没确认的最近搜索改动;回忆的封面在本地库里看还在不在、没归档(不在了换成这条回忆里还在的第一张) */
   lists(): Lists | null {
     const srv = this.meta<ServerLists>('lists')
     if (!srv) return null
     let recents = srv.recents
+    let pins = srv.pins ?? []
     const ops: string[] = []
     for (const o of this.ops)
       if (recentOp(o.op)) {
         ops.push(o.op.id)
-        recents = applyRecentOp(recents, o.op)
+        if (pathOf(o.op) === '/api/search/recents') recents = applyRecentOp(recents, o.op)
+        else pins = applyPinOp(pins, o.op)
       }
     const memories = srv.memories.flatMap((m) => {
       const archived = m.cover ? this.value('SELECT archived FROM photos WHERE id = ?', [m.cover.id]) : 1
@@ -784,7 +817,58 @@ export class Store {
       const it = JSON.parse(r.item) as Rec
       return [{ ...m, cover: { id: it.id, thumb: it.thumb } }]
     })
-    return { ...srv, memories, recents, v: `${this.cursor().l}:${ops.join(',')}` }
+    return { ...srv, memories, recents, pins, v: `${this.cursor().l}:${ops.join(',')}` }
+  }
+  /** Recent Days 的卡片:[from, to] 这几天里有可看照片的天,新的在前。
+   *  可看的:参与精选的每组代表、视频(录屏除外);还没派生的先按大类(不是截图 / 文档 / 录屏,还没分类的先不算)。
+   *  封面 = 照片分最高的(都没分取最新的);place = 最主要的地点,没有地点时 tag = 当天最多的标签 */
+  private dayCards(from: number, to: number): Day[] {
+    const lo = from * DAY_MS + DAY_START_MS
+    const hi = (to + 1) * DAY_MS + DAY_START_MS
+    const rows = this.items('SELECT p.item FROM photos p WHERE p.archived = 0 AND p.month >= ? AND p.month <= ? AND p.taken_at >= ? AND p.taken_at < ?', [monthOf(lo), monthOf(hi), lo, hi])
+    const byDay = new Map<number, Rec[]>()
+    for (const r of rows) {
+      const day = Math.floor((r.takenAt - DAY_START_MS) / DAY_MS)
+      byDay.set(day, [...(byDay.get(day) ?? []), r])
+    }
+    const shown = (r: Rec) => (r.kind === 'video' ? r.category !== '录屏' : r.pick != null ? r.pick : !!r.category && !EXCLUDED.includes(r.category))
+    const top = (counts: Map<string, number>) => [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
+    return [...byDay]
+      .sort((a, b) => b[0] - a[0])
+      .flatMap(([day, all]) => {
+        const picks = all.filter(shown)
+        if (!picks.length) return []
+        const cover = [...picks].sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || b.takenAt - a.takenAt)[0]
+        const places = new Map<string, number>()
+        const tags = new Map<string, number>()
+        for (const r of picks) {
+          const loc = r.location ?? r.placeInferred
+          const name = loc?.district ?? loc?.place ?? loc?.province ?? loc?.country
+          if (name) places.set(name, (places.get(name) ?? 0) + 1)
+          for (const t of r.tags) tags.set(t, (tags.get(t) ?? 0) + 1)
+        }
+        const place = top(places)
+        return [{ day, count: all.length, cover: { id: cover.id, thumb: cover.thumb }, place, tag: place ? null : top(tags) }]
+      })
+  }
+  /** Featured Photos、Recent Days、固定的某一天 */
+  private highlights(pins: PinRef[]) {
+    const today = logicalToday()
+    const featured = this.items('SELECT p.item FROM photos p WHERE p.featured_at IS NOT NULL AND p.archived = 0 ORDER BY p.featured_at DESC LIMIT 12', [])
+    const days = this.dayCards(today - 29, today)
+    const pinDays: Record<string, Day> = {}
+    for (const p of pins) {
+      if (!p.id.startsWith('day:')) continue
+      const d = Number(p.id.slice(4))
+      if (!Number.isInteger(d)) continue
+      // 这天没有可看的照片:照样显示,封面用这天的第一张
+      pinDays[d] = this.dayCards(d, d)[0] ?? (() => {
+        const lo = d * DAY_MS + DAY_START_MS
+        const r = this.items('SELECT p.item FROM photos p WHERE p.archived = 0 AND p.taken_at >= ? AND p.taken_at < ? ORDER BY p.taken_at LIMIT 1', [lo, lo + DAY_MS])[0]
+        return { day: d, count: Number(this.value('SELECT COUNT(*) FROM photos WHERE archived = 0 AND taken_at >= ? AND taken_at < ?', [lo, lo + DAY_MS])), cover: r ? { id: r.id, thumb: r.thumb } : null, place: null, tag: null }
+      })()
+    }
+    return { featured, days, today, pinDays }
   }
   /** 地图上的照片:有坐标、没归档的,新的在前 */
   mapItems(limit = -1): (Rec & { lat: number; lon: number })[] {

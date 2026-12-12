@@ -8,7 +8,7 @@ import { localLists, syncStore, useStoreVersion, type Lists, type ShelfMemory } 
 
 // 以前这些列表各自缓存在 localStorage 里:不用了
 try {
-  for (const k of ['albums.cache.modified', 'albums.cache.name', 'people.cache']) localStorage.removeItem(k)
+  for (const k of ['albums.cache.modified', 'albums.cache.name', 'people.cache', 'highlights.cache', 'pins.cache']) localStorage.removeItem(k)
 } catch {}
 
 /** 本地库里的列表(还没同步到过为 null);本地库每变一次重画 */

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react'
-import type { AlbumSummary, Pin } from '../api/types'
+import type { AlbumSummary } from '../api/types'
 import { readJSON } from '../lib/cache'
 import { smartCover, useStoreVersion } from '../lib/photoStore'
 import { useAlbums } from '../hooks/useAlbums'
@@ -28,7 +28,7 @@ export default function SearchCollections({ q, onOpen, renderCount }: { q: strin
   // Media Types / Utilities 各项的封面:在本地照片库里算(固定过、自己选过封面的用那张,和 Pinned 里一样)
   const v = useStoreVersion()
   const covers = useMemo(() => {
-    const own = new Map((readJSON<Pin[]>('pins.cache') ?? []).flatMap((p) => ('own' in p && p.own ? [[p.id, p.own] as const] : [])))
+    const own = new Map((lists?.pins ?? []).flatMap((p) => (p.own ? [[p.id, p.own] as const] : [])))
     const out: Record<string, AlbumSummary['cover']> = {}
     for (const id of new Set(Object.values(PILL_PIN))) out[id] = smartCover(id, own.get(id)) ?? null
     return out

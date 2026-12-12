@@ -161,21 +161,21 @@ const DAY_START_MS = 4 * 3_600_000
 // 和序号 > D 的删除记录。第一次同步传 rev=-1。more = 还有没取完的照片(接着用最后一张的 rev、id 再取)。
 // 每张照片除了列表条目的字段,还带 flaggedAt(收藏 / 归档的时间,Sort by Added 用)、selfie、docKinds(文档子类)、
 // albums(所在相册 → 加进去的先后,相册里 Sort by Added 用)、people(照片上有哪几个人)、featuredAt(进精选的时间,移除了为 null)、
-// tags(标签,搜索用)、viewedAt(最后查看的时间,Recently Viewed)、geo([纬度, 经度],地图;没有为 null)。
-// g = 前端存着的旅行 / 回忆的版本(sync_groups.seq,见 migrations/0058),和现在的不一样就整份带上 groups:
-// trips = 旅行 id → 移出的照片(没移出过的不在里面);memories = 回忆 id → [选的照片, 移出的照片]
+// tags(标签,搜索用)、viewedAt(最后查看的时间,Recently Viewed)、geo([纬度, 经度],地图;没有为 null)、
+// pick / score / placeInferred(派生结果,Featured / Recent Days 在前端算)。
+// l = 前端存着的列表版本(sync_lists.seq,见 migrations/0061),和现在的不一样就整份带上 lists:相册、人物、旅行、回忆、
+// 固定的集合、最近搜索,和 groups(trips = 旅行 id → 移出的照片;memories = 回忆 id → [选的照片, 移出的照片])
 // ---------------------------------------------------------------------------
 const SYNC_PAGE = 1500
 app.get('/api/sync', async (c) => {
   const rev = Number(c.req.query('rev') ?? -1)
   const id = c.req.query('id') ?? ''
   const del = Number(c.req.query('del') ?? 0)
-  const g = Number(c.req.query('g') ?? 0)
   const l = Number(c.req.query('l') ?? 0)
-  if (!Number.isInteger(rev) || !Number.isInteger(del) || !Number.isInteger(g) || !Number.isInteger(l)) return c.json({ success: false, error: '参数不合法' }, 400)
+  if (!Number.isInteger(rev) || !Number.isInteger(del) || !Number.isInteger(l)) return c.json({ success: false, error: '参数不合法' }, 400)
   const db = c.env.photogallery_d1
   try {
-    const [rows, gone, seq, gseq, lseq] = await db.batch([
+    const [rows, gone, seq, lseq] = await db.batch([
       db
         .prepare(
           `SELECT ${ASSET_COLUMNS}, rev, flagged_at, selfie,
@@ -185,16 +185,16 @@ app.get('/api/sync', async (c) => {
             (SELECT added_at FROM featured WHERE asset_id = assets.id AND removed = 0) AS featured_at,
             (SELECT json_group_array(tag) FROM asset_tags WHERE asset_id = assets.id AND tag != '') AS tags,
             (SELECT viewed_at FROM asset_usage WHERE asset_id = assets.id) AS viewed_at,
+            (SELECT json_array(eligible = 1 AND is_rep = 1, photo_score, place_inferred) FROM asset_derived WHERE asset_id = assets.id) AS derived,
             geo_lat, geo_lon
           FROM assets INDEXED BY idx_assets_rev WHERE rev > ?1 OR (rev = ?1 AND id > ?2) ORDER BY rev, id LIMIT ?3`,
         )
         .bind(rev, id, SYNC_PAGE + 1),
       db.prepare('SELECT id, seq FROM sync_deleted WHERE seq > ?1 ORDER BY seq LIMIT 5000').bind(del),
       db.prepare('SELECT seq FROM sync_seq WHERE id = 1'),
-      db.prepare('SELECT seq FROM sync_groups WHERE id = 1'),
       db.prepare('SELECT seq FROM sync_lists WHERE id = 1'),
     ])
-    type SyncRow = AssetRow & { rev: number; flagged_at: number | null; selfie: number; doc_kinds: string | null; albums: string | null; people: string | null; featured_at: number | null; tags: string | null; viewed_at: number | null; geo_lat: number | null; geo_lon: number | null }
+    type SyncRow = AssetRow & { rev: number; flagged_at: number | null; selfie: number; doc_kinds: string | null; albums: string | null; people: string | null; featured_at: number | null; tags: string | null; viewed_at: number | null; derived: string | null; geo_lat: number | null; geo_lon: number | null }
     const list = rows.results as SyncRow[]
     const page = list.slice(0, SYNC_PAGE)
     const json = <T>(text: string | null, empty: T): T => {
@@ -204,7 +204,9 @@ app.get('/api/sync', async (c) => {
         return empty
       }
     }
-    const items = page.map((r) => ({
+    const items = page.map((r) => {
+      const d = json<[number, number | null, string | null] | null>(r.derived, null)
+      return {
       ...toItem(r),
       rev: r.rev,
       flaggedAt: r.flagged_at,
@@ -216,25 +218,18 @@ app.get('/api/sync', async (c) => {
       tags: json<string[]>(r.tags, []),
       viewedAt: r.viewed_at,
       geo: r.geo_lat != null && r.geo_lon != null ? [r.geo_lat, r.geo_lon] : null,
-    }))
-    const deleted = gone.results as { id: string; seq: number }[]
-    const gNow = (gseq.results[0] as { seq: number } | undefined)?.seq ?? 0
-    let groups: { trips: Record<string, string[]>; memories: Record<string, [string[], string[]]> } | undefined
-    if (gNow !== g) {
-      const [trips, mems] = await db.batch([
-        db.prepare(`SELECT id, excluded FROM trips WHERE excluded != '[]'`),
-        db.prepare('SELECT id, asset_ids, excluded FROM memories'),
-      ])
-      groups = {
-        trips: Object.fromEntries((trips.results as { id: string; excluded: string }[]).map((t) => [t.id, json<string[]>(t.excluded, [])])),
-        memories: Object.fromEntries((mems.results as { id: string; asset_ids: string; excluded: string }[]).map((m) => [m.id, [json<string[]>(m.asset_ids, []), json<string[]>(m.excluded, [])]])),
-      }
+      // 派生结果(Recent Days 用):pick = 参与精选的每组代表,score = 照片分,placeInferred = 没有地点时借来的;还没派生过的 pick 为 null
+      pick: d ? d[0] === 1 : null,
+      score: d ? d[1] : null,
+      placeInferred: d ? parseLocation(d[2]) : null,
     }
-    // 相册、人物、旅行、回忆的列表和最近搜索:版本(sync_lists.seq)和前端的不一样就整份带上
+    })
+    const deleted = gone.results as { id: string; seq: number }[]
+    // 相册、人物、旅行、回忆、固定的集合的列表和最近搜索:版本(sync_lists.seq)和前端的不一样就整份带上
     const lNow = (lseq.results[0] as { seq: number } | undefined)?.seq ?? 0
     const lists = lNow !== l ? await (async () => {
-      const [albums, people, trips, memories, recents] = await Promise.all([albumList(db), peopleList(db), tripList(db), memoryList(db), recentList(db)])
-      return { albums, people, trips, memories, recents }
+      const [albums, people, trips, memories, recents, pins, groups] = await Promise.all([albumList(db), peopleList(db), tripList(db), memoryList(db), recentList(db), pinList(db), groupList(db)])
+      return { albums, people, trips, memories, recents, pins, groups }
     })() : undefined
     c.header('Cache-Control', 'no-store')
     return c.json({
@@ -244,8 +239,6 @@ app.get('/api/sync', async (c) => {
       deleted: deleted.map((d) => d.id),
       del: deleted.length ? deleted[deleted.length - 1].seq : del,
       seq: (seq.results[0] as { seq: number } | undefined)?.seq ?? 0,
-      g: gNow,
-      ...(groups ? { groups } : {}),
       l: lNow,
       ...(lists ? { lists } : {}),
     })
@@ -781,7 +774,7 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
       ON CONFLICT(${cols[0]}) DO UPDATE SET ${cols.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')} WHERE ${changed(compare)}`
   const live = `${col(0)} IN (SELECT id FROM assets)` // 读完到写入之间删掉的照片不写(外键)
   const kept = fresh.filter((c) => c.n > 0 || Object.keys(c.hist).length > 0)
-  const DERIVED_COLS = ['asset_id', 'moment_id', 'day', 'group_id', 'is_rep', 'place_inferred', 'photo_score', 'eligible', 'uniq', 'parts', 'theme_sims']
+  const DERIVED_COLS = ['asset_id', 'moment_id', 'day', 'group_id', 'is_rep', 'place_inferred', 'photo_score', 'eligible', 'uniq', 'theme_sims']
   // 参与的照片(每组代表)和各主题的相似度,回忆用(0047)
   const vecOf = new Map(assets.map((a) => [a.id, a.vec]))
   const simsHex = (d: { asset_id: string; eligible: number; is_rep: number }) => {
@@ -801,8 +794,8 @@ async function deriveBatch(db: D1Database): Promise<DeriveRun> {
     db.prepare('DELETE FROM moments WHERE day IN (SELECT value FROM json_each(?1)) AND id NOT IN (SELECT value FROM json_each(?2))').bind(dj, JSON.stringify(r.moments.map((m) => m.id))),
     ...insert(upsert('moments', MOMENT_COLS, [...plain(8), `unhex(${col(8)})`, col(9), col(10)]),
       r.moments.map((m) => [m.id, m.day, m.start_at, m.end_at, m.photo_count, m.group_count, m.dated, m.place, hexOf(m.centroid), m.novelty, m.score]), 60),
-    ...insert(upsert('asset_derived', DERIVED_COLS, [...plain(10), `unhex(${col(10)})`], live),
-      r.derived.map((d) => [d.asset_id, d.moment_id, d.day, d.group_id, d.is_rep, d.place_inferred, d.photo_score, d.eligible, d.uniq, d.parts, simsHex(d)]), 300),
+    ...insert(upsert('asset_derived', DERIVED_COLS, [...plain(9), `unhex(${col(9)})`], live),
+      r.derived.map((d) => [d.asset_id, d.moment_id, d.day, d.group_id, d.is_rep, d.place_inferred, d.photo_score, d.eligible, d.uniq, simsHex(d)]), 300),
     // 每天摘要和全库总和(12.1):这几天换成新的贡献(没有贡献的天删掉,其余变了才写)
     db.prepare('DELETE FROM day_stats WHERE day IN (SELECT value FROM json_each(?1)) AND day NOT IN (SELECT value FROM json_each(?2))').bind(dj, JSON.stringify(kept.map((c) => c.day))),
     ...insert(upsert('day_stats', ['day', 'n', 'vsum', 'hist', 'updated_at'], [col(0), col(1), `unhex(${col(2)})`, col(3), String(started)], 'true', ['n', 'vsum', 'hist']),
@@ -2049,8 +2042,6 @@ const faceCrop = (r: { asset_id: string; x: number; y: number; w: number; h: num
 })
 
 /** People 页 / 栏:过显示门槛的人(6.4 第 4 步;"我"总显示),隐藏的不给。顺序:"我"、收藏的、按排名,少显示的最后 */
-app.get('/api/people', async (c) => c.json({ success: true, people: await peopleList(c.env.photogallery_d1) }))
-
 /** People 列表(也随同步发给前端的本地库,见 /api/sync 的 lists):隐藏的、没照片的、没过显示门槛的不在里面 */
 async function peopleList(db: D1Database) {
   const rows = (
@@ -2878,19 +2869,6 @@ async function albumExists(db: D1Database, albumId: string): Promise<boolean> {
 
 // 相册集列表(张数和默认封面由前端在本地照片库里算,这里只给自己选过的封面)。
 // sort=modified(默认)按最后修改时间从新到旧;sort=name 按名字(不区分大小写)从 A 到 Z
-const ALBUM_SORTS = ['modified', 'name']
-app.get('/api/albums', async (c) => {
-  const sort = c.req.query('sort') ?? 'modified'
-  if (!ALBUM_SORTS.includes(sort)) return c.json({ success: false, error: 'sort 不合法' }, 400)
-  try {
-    const albums = await albumList(c.env.photogallery_d1)
-    if (sort === 'name') albums.sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base' }) || y.createdAt - x.createdAt)
-    return c.json({ success: true, albums })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
 /** 相册集列表,最后修改的在前(也随同步发给前端的本地库)。张数和默认封面前端在本地照片库里算;own = 自己选过的封面 */
 async function albumList(db: D1Database) {
   const { results } = await db
@@ -3043,96 +3021,18 @@ const PIN_WHERE: Record<string, { sql: string; args: (string | number)[] }> = {
   illustrations: { sql: `+archived = 0 AND id IN (SELECT asset_id FROM asset_doc_kinds WHERE kind = 'illustration')`, args: [] },
   qrCodes: { sql: `+archived = 0 AND id IN (SELECT asset_id FROM asset_doc_kinds WHERE kind = 'qrcode')`, args: [] },
 }
-/** 封面和张数由前端在本地照片库里算的固定入口(智能集合、Media Types / Utilities 列表页、最近查看、地图、精选),后端只记自己选的封面(pins.cover_id) */
-const PIN_LOCAL = new Set([...Object.keys(PIN_WHERE), 'mediaTypes', 'utilities', 'recentlyViewed', 'map', 'featured'])
-/** 其余固定入口的封面(本地照片库里没有这些资料):albums = 所有相册集页,封面是最近修改的相册集的封面 */
-const PIN_COVER: Record<string, string> = {
-  albums: `SELECT COALESCE((SELECT id FROM assets WHERE id = al.cover_asset_id), (SELECT asset_id FROM album_assets WHERE album_id = al.id ORDER BY rowid LIMIT 1)) AS id
-    FROM albums al ORDER BY al.updated_at DESC, al.created_at DESC, al.id LIMIT 1`,
-  // Collections 的几个列表页:People(排第一的人,封面按人脸框裁,见 readPins)、Trips(最近一次旅行)、Memories(最新上架的回忆)、
-  // Recent Days(最近一张参与精选的照片)
-  people: `SELECT ${FACE_CROP_COLS} FROM people p CROSS JOIN faces f ON f.id = p.cover_face_id CROSS JOIN assets a ON a.id = f.asset_id
-      WHERE p.kind = 'person' AND p.visibility != 'hidden' AND p.photo_count > 0 AND (p.is_me = 1 OR p.name IS NOT NULL OR p.visibility = 'favorite')
-      ORDER BY p.is_me DESC, p.visibility = 'favorite' DESC, p.rank DESC LIMIT 1`,
-  trips: `SELECT cover_id AS id FROM trips WHERE status = 'trip' AND cover_id IS NOT NULL ORDER BY start_day DESC LIMIT 1`,
-  memories: `SELECT ${MEMORY_SHOWN_COVER} AS id FROM memories m WHERE m.status = 'shown' ORDER BY m.shown_at DESC LIMIT 1`,
-  recentDays: 'SELECT a.id FROM assets a CROSS JOIN asset_derived d ON d.asset_id = a.id WHERE a.archived = 0 AND d.eligible = 1 AND d.is_rep = 1 ORDER BY a.taken_at DESC LIMIT 1',
-}
+/** 固定入口(智能集合、Media Types / Utilities、最近查看、地图、精选和几个列表页):封面和张数前端在本地算,后端只记自己选的封面(pins.cover_id) */
+const PIN_LOCAL = new Set([...Object.keys(PIN_WHERE), 'mediaTypes', 'utilities', 'recentlyViewed', 'map', 'featured', 'albums', 'people', 'trips', 'memories', 'recentDays'])
 /** 一个人 / 一次旅行 / 一条回忆 / Recent Days 的某一天也能固定:'person:' + 人物 id、'trip:' + 旅行 id、'memory:' + 回忆 id、'day:' + 逻辑日编号 */
 const PIN_ITEMS = ['person:', 'trip:', 'memory:', 'day:']
 const pinIdOk = (x: unknown) =>
-  typeof x === 'string' && (PIN_LOCAL.has(x) || !!PIN_COVER[x] || [PIN_ALBUM, ...PIN_ITEMS].some((k) => x.startsWith(k) && x.length > k.length))
+  typeof x === 'string' && (PIN_LOCAL.has(x) || [PIN_ALBUM, ...PIN_ITEMS].some((k) => x.startsWith(k) && x.length > k.length))
 /** 同一个地方去过几次(标题重名,uses = 同名的旅行数):标题后面带上年月,"成都 · 2024年7月" */
 const tripTitle = (title: string | null, uses: number, startDay: number) => {
   if (!title || uses < 2) return title
   const d = new Date(startDay * DAY_MS + DAY_START_MS) // taken_at 是墙上时间
   return `${title} · ${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月`
 }
-
-// Recent Days 每天一张的摘要(首页那一排、固定在 Pinned 里的某一天共用)。照片:taken_at 在 [?1, ?3) 里、没归档的;?2 = CLIP 模型
-const DAY_ROWS_SQL = `SELECT a.id, a.taken_at, a.kind, a.category, a.location, d.eligible, d.is_rep, d.photo_score, d.place_inferred, (x.asset_id IS NOT NULL) AS analyzed
-  FROM assets a LEFT JOIN asset_derived d ON d.asset_id = a.id LEFT JOIN asset_analysis x ON x.asset_id = a.id AND x.clip_model = ?2
-  WHERE a.taken_at >= ?1 AND a.taken_at < ?3 AND a.archived = 0`
-const DAY_TAGS_SQL = `SELECT t.asset_id, t.tag FROM asset_tags t WHERE t.tag != '' AND t.asset_id IN (SELECT id FROM assets WHERE taken_at >= ?1 AND taken_at < ?2 AND archived = 0)`
-type DayRow = { id: string; taken_at: number; kind: string; category: string | null; location: string | null; eligible: number | null; is_rep: number | null; photo_score: number | null; place_inferred: string | null; analyzed: number }
-/** 每天 { day, count(这天没归档的照片数), cover(照片分最高的一张), place(最主要的地点), tag(没有地点时当天最多的标签) },新的在前;没有可看照片的天不给 */
-function dayCards(rows: DayRow[], tags: { asset_id: string; tag: string }[], today = Infinity) {
-  const tagsOf = new Map<string, string[]>()
-  for (const t of tags) tagsOf.set(t.asset_id, [...(tagsOf.get(t.asset_id) ?? []), t.tag])
-  const byDay = new Map<number, DayRow[]>()
-  for (const r of rows) {
-    const day = logicalDay(r.taken_at)
-    if (day > today) continue
-    byDay.set(day, [...(byDay.get(day) ?? []), r])
-  }
-  const excluded = (r: DayRow) => !r.category || ['截图', '文档', '录屏'].includes(r.category)
-  // 派生过且分析过的按派生结果;否则(刚传的)先按大类
-  const shown = (r: DayRow) => (r.kind === 'video' ? r.category !== '录屏' : r.analyzed && r.eligible !== null ? r.eligible === 1 && r.is_rep === 1 : !excluded(r))
-  const top = (counts: Map<string, number>) => [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
-  return [...byDay]
-    .sort((a, b) => b[0] - a[0])
-    .flatMap(([day, all]) => {
-      const picks = all.filter(shown)
-      if (!picks.length) return []
-      // 封面:照片分最高的;都没分(刚传的、视频)取最新的
-      const cover = [...picks].sort((a, b) => (b.photo_score ?? -1) - (a.photo_score ?? -1) || b.taken_at - a.taken_at)[0]
-      const places = new Map<string, number>()
-      const tagCount = new Map<string, number>()
-      for (const r of picks) {
-        const loc = parseLocation(r.location) ?? parseLocation(r.place_inferred)
-        const name = loc?.district ?? loc?.place ?? loc?.province ?? loc?.country
-        if (name) places.set(name, (places.get(name) ?? 0) + 1)
-        for (const t of tagsOf.get(r.id) ?? []) tagCount.set(t, (tagCount.get(t) ?? 0) + 1)
-      }
-      const place = top(places)
-      return [{ day, count: all.length, cover: coverOf(cover.id), place, tag: place ? null : top(tagCount) }]
-    })
-}
-
-// Collections 首页的 Featured Photos 和 Recent Days(第 7、8 节)。today=前端算的今天的逻辑日编号(按手机的时区;不传按 +8)。
-// featured:精选队列最新的 12 张(首页那一排;点进去是 featured=1 的整个网格)。
-// days:最近 30 个逻辑日里有可看照片的,每天 { day, count(这天没归档的照片数), cover(照片分最高的一张), place(最主要的地点), tag(没有地点时当天最多的标签) },新的在前。
-// 可看的照片:参与精选的每组代表、视频;还没分析或还没派生的,只要大类不是截图 / 文档 / 录屏(还没分类的先不算)就先算上(第 8 节"不等分析")
-app.get('/api/collections/highlights', async (c) => {
-  const db = c.env.photogallery_d1
-  const todayRaw = Number(c.req.query('today'))
-  const today = Number.isInteger(todayRaw) && Math.abs(todayRaw - todayDay()) <= 2 ? todayRaw : todayDay()
-  const lo = (today - 29) * DAY_MS + DAY_START_MS
-  try {
-    const [feat, rows, tags] = await db.batch([
-      db.prepare(`SELECT ${ASSET_COLUMNS} FROM (SELECT asset_id, added_at FROM featured WHERE removed = 0 ORDER BY added_at DESC LIMIT 30) f CROSS JOIN assets ON assets.id = f.asset_id WHERE +archived = 0 ORDER BY f.added_at DESC LIMIT 12`),
-      db.prepare(DAY_ROWS_SQL).bind(lo, CONFIG.ANALYSIS_CLIP_MODEL, Number.MAX_SAFE_INTEGER),
-      db.prepare(DAY_TAGS_SQL).bind(lo, Number.MAX_SAFE_INTEGER),
-    ])
-    const days = dayCards(rows.results as DayRow[], tags.results as { asset_id: string; tag: string }[], today)
-    c.header('Cache-Control', 'private, max-age=60')
-    // 旅行、回忆的列表随同步存在前端的本地库里(见 /api/sync 的 lists),这里不再带
-    return c.json({ success: true, today, featured: (feat.results as AssetRow[]).map(toItem), days })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
 
 /** 旅行列表,新的在前(随同步发给前端的本地库)。旅行中就出现(9.4),之后随新照片更新 */
 async function tripList(db: D1Database) {
@@ -3148,10 +3048,12 @@ async function tripList(db: D1Database) {
  *  until = 到这个时间下架(收藏的为 null):前端按时间自己去掉,不用等服务器。封面是自己选的那张,前端在本地库里看它还在不在、没归档 */
 async function memoryList(db: D1Database) {
   const shelf = M.SHELF_DAYS * DAY_MS
-  type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; shown_at: number | null; unpinned_at: number | null; cover: string | null }
+  type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; shown_at: number | null; unpinned_at: number | null; cover: string | null; shelf: number }
+  // 固定了的回忆不管还在不在架上、删没删都在列表里(Pinned 里照样显示),不在架上的 until = 0
   const { results } = await db
-    .prepare(`SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, m.shown_at, m.unpinned_at, ${MEMORY_SHOWN_COVER} AS cover
-      FROM memories m WHERE m.status = 'shown' AND (m.shown_at > ?1 OR m.favorite = 1 OR m.unpinned_at > ?1) ORDER BY m.shown_at DESC`)
+    .prepare(`SELECT * FROM (SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, m.shown_at, m.unpinned_at, ${MEMORY_SHOWN_COVER} AS cover,
+        (m.status = 'shown' AND (m.shown_at > ?1 OR m.favorite = 1 OR m.unpinned_at > ?1)) AS shelf
+      FROM memories m) WHERE shelf = 1 OR 'memory:' || id IN (SELECT id FROM pins) ORDER BY shown_at DESC`)
     .bind(Date.now() - shelf)
     .all<MemRow>()
   return results.map((m) => ({
@@ -3163,8 +3065,30 @@ async function memoryList(db: D1Database) {
     end: m.end_day,
     favorite: m.favorite === 1,
     cover: coverOf(m.cover),
-    until: m.favorite === 1 ? null : Math.max(m.shown_at ?? 0, m.unpinned_at ?? 0) + shelf,
+    until: !m.shelf ? 0 : m.favorite === 1 ? null : Math.max(m.shown_at ?? 0, m.unpinned_at ?? 0) + shelf,
   }))
+}
+
+/** 固定的集合,按顺序;own = 自己选的封面(智能集合)。点进去是什么、封面和名字前端用本地的列表和照片库算 */
+async function pinList(db: D1Database) {
+  const { results } = await db.prepare('SELECT id, cover_id FROM pins ORDER BY position, id').all<{ id: string; cover_id: string | null }>()
+  return results.map((r) => ({ id: r.id, own: r.cover_id }))
+}
+
+/** 旅行移出的照片(没移出过的不在里面)、回忆选的 / 移出的照片:前端本地库按这些算旅行、回忆里有哪些照片 */
+async function groupList(db: D1Database) {
+  const json = (t: string | null): string[] => {
+    try {
+      return t ? (JSON.parse(t) as string[]) : []
+    } catch {
+      return []
+    }
+  }
+  const [trips, mems] = await db.batch([db.prepare(`SELECT id, excluded FROM trips WHERE excluded != '[]'`), db.prepare('SELECT id, asset_ids, excluded FROM memories')])
+  return {
+    trips: Object.fromEntries((trips.results as { id: string; excluded: string }[]).map((t) => [t.id, json(t.excluded)])),
+    memories: Object.fromEntries((mems.results as { id: string; asset_ids: string; excluded: string }[]).map((m) => [m.id, [json(m.asset_ids), json(m.excluded)]])),
+  }
 }
 
 /** 搜索页的最近搜索,最新的在前 */
@@ -3195,81 +3119,6 @@ app.delete('/api/search/recents', async (c) => {
   return c.json({ success: true })
 })
 
-/** 当前固定的集合,按顺序。固定入口:{ id, cover };相册集:{ id: 'album:…', album: 和 /api/albums 里一样的一项 }(相册集已经不在的跳过);
- *  一个人 / 一次旅行 / 一条回忆:{ id, person | trip | memory: 和 People、Trips、Memories 里一样的一项 }。
- *  人隐藏了、旅行删掉了就不显示;回忆不管还在不在架上、删没删都照样显示(固定了就一直留着,见 runMemories) */
-async function readPins(db: D1Database) {
-  const { results: rows } = await db.prepare('SELECT id, cover_id FROM pins ORDER BY position, id').all<{ id: string; cover_id: string | null }>()
-  const idsOf = (prefix: string) => JSON.stringify(rows.filter((r) => r.id.startsWith(prefix)).map((r) => r.id.slice(prefix.length)))
-  const smart = rows.filter((r) => PIN_COVER[r.id])
-  const pinDays = rows.filter((r) => r.id.startsWith('day:')).map((r) => Number(r.id.slice(4))).filter(Number.isInteger)
-  const [albumRes, personRes, tripRes, memoryRes, ...rest] = await db.batch([
-    db.prepare(`SELECT al.id, al.name, al.created_at, al.updated_at, (SELECT id FROM assets WHERE id = al.cover_asset_id) AS own
-      FROM albums al WHERE al.id IN (SELECT value FROM json_each(?1))`).bind(idsOf(PIN_ALBUM)),
-    db.prepare(`SELECT p.id, p.name, p.is_me, p.visibility, p.photo_count AS count, ${FACE_CROP_COLS}
-      FROM people p LEFT JOIN faces f ON f.id = p.cover_face_id LEFT JOIN assets a ON a.id = f.asset_id
-      WHERE p.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1)) AND p.visibility != 'hidden'`).bind(idsOf('person:')),
-    db.prepare(`SELECT t.id, t.start_day, t.end_day, t.status, t.title, t.photo_count, t.cover_id, t.ongoing,
-        (SELECT COUNT(*) FROM trips u WHERE u.status = 'trip' AND u.title = t.title) AS uses
-      FROM trips t WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.status != 'hidden'`).bind(idsOf('trip:')),
-    db.prepare(`SELECT m.id, m.type, m.title, m.subtitle, m.start_day, m.end_day, m.favorite, ${MEMORY_SHOWN_COVER} AS cover
-      FROM memories m WHERE m.id IN (SELECT value FROM json_each(?1))`).bind(idsOf('memory:')),
-    ...smart.map((r) => db.prepare(PIN_COVER[r.id])),
-    // 固定的某一天:和 Recent Days 一样的摘要(过了 30 天也照样在)
-    ...pinDays.flatMap((d) => {
-      const lo = d * DAY_MS + DAY_START_MS
-      return [db.prepare(DAY_ROWS_SQL).bind(lo, CONFIG.ANALYSIS_CLIP_MODEL, lo + DAY_MS), db.prepare(DAY_TAGS_SQL).bind(lo, lo + DAY_MS)]
-    }),
-  ])
-  const coverRes = rest.slice(0, smart.length)
-  const days = new Map(
-    pinDays.map((d, i) => {
-      const r = rest[smart.length + 2 * i].results as DayRow[]
-      const t = rest[smart.length + 2 * i + 1].results as { asset_id: string; tag: string }[]
-      return [String(d), dayCards(r, t)[0] ?? { day: d, count: r.length, cover: coverOf(r[0]?.id ?? null), place: null, tag: null }]
-    }),
-  )
-  type PersonRow = { id: number; name: string | null; is_me: number; visibility: string; count: number; asset_id: string | null; x: number; y: number; w: number; h: number; width: number | null; height: number | null }
-  type TripRow = { id: string; start_day: number; end_day: number; status: string; title: string | null; photo_count: number; cover_id: string | null; ongoing: number; uses: number }
-  type MemRow = { id: string; type: string; title: string; subtitle: string | null; start_day: number; end_day: number; favorite: number; cover: string | null }
-  const albums = new Map((albumRes.results as { id: string; name: string; created_at: number; updated_at: number; own: string | null }[]).map((r) => [r.id, r]))
-  const people = new Map((personRes.results as PersonRow[]).map((r) => [String(r.id), r]))
-  const trips = new Map((tripRes.results as TripRow[]).map((r) => [r.id, r]))
-  const memories = new Map((memoryRes.results as MemRow[]).map((r) => [r.id, r]))
-  // 封面:People 是排第一的人的脸(带人脸框,前端按框裁),其余是一张照片
-  const covers = new Map(
-    smart.map((r, i) => {
-      const row = (coverRes[i].results as ({ id?: string | null } & Partial<PersonRow>)[])[0]
-      if (r.id === 'people') return [r.id, row?.asset_id ? { ...coverOf(row.asset_id)!, crop: faceCrop(row as Parameters<typeof faceCrop>[0]) } : null]
-      return [r.id, coverOf(row?.id ?? null)]
-    }),
-  )
-  const pins: ({ id: string } & Record<string, unknown>)[] = []
-  for (const { id, cover_id } of rows) {
-    const key = id.slice(id.indexOf(':') + 1)
-    // 本地算封面的:own = 自己选的封面(这张还符合条件就用它),cover 留给前端填
-    if (PIN_LOCAL.has(id)) pins.push({ id, cover: null, ...(cover_id ? { own: cover_id } : {}) })
-    else if (PIN_COVER[id]) pins.push({ id, cover: covers.get(id) ?? null })
-    else if (id.startsWith(PIN_ALBUM)) {
-      const r = albums.get(key)
-      if (r) pins.push({ id, album: { id: r.id, name: r.name, count: 0, createdAt: r.created_at, updatedAt: r.updated_at, cover: coverOf(r.own), ...(r.own ? { own: true } : {}) } })
-    } else if (id.startsWith('person:')) {
-      const r = people.get(key)
-      if (r) pins.push({ id, person: { id: r.id, name: r.name, isMe: !!r.is_me, visibility: r.visibility, count: r.count, cover: r.asset_id ? faceCrop(r as Parameters<typeof faceCrop>[0]) : null } })
-    } else if (id.startsWith('trip:')) {
-      const t = trips.get(key)
-      if (t) pins.push({ id, trip: { id: t.id, start: t.start_day, end: t.end_day, status: t.status, title: tripTitle(t.title, t.uses, t.start_day), count: t.photo_count, cover: coverOf(t.cover_id), ongoing: t.ongoing === 1 } })
-    } else if (id.startsWith('memory:')) {
-      const m = memories.get(key)
-      if (m) pins.push({ id, memory: { id: m.id, type: m.type, title: m.title, subtitle: m.subtitle, start: m.start_day, end: m.end_day, favorite: m.favorite === 1, cover: coverOf(m.cover) } })
-    } else if (id.startsWith('day:')) {
-      const d = days.get(key)
-      if (d) pins.push({ id, day: d })
-    }
-  }
-  return pins
-}
-
 // Collections 页的排版(换设备也一样):app_state('collections_layout') = { order?: 栏的 ID 列表, size?: 封面大小 };没存过的项不返回,前端用默认
 type CollectionsLayout = { order?: string[]; size?: string }
 app.get('/api/collections/layout', async (c) => {
@@ -3299,14 +3148,6 @@ app.put('/api/collections/layout', async (c) => {
 })
 
 
-app.get('/api/pins', async (c) => {
-  try {
-    return c.json({ success: true, pins: await readPins(c.env.photogallery_d1) })
-  } catch (error) {
-    return c.json({ success: false, error: String(error) }, 500)
-  }
-})
-
 // 整体替换固定的集合(增、删、排序都走这一个)。body: { ids: [...] } 按顺序;不认识的固定入口、不存在的相册集报错
 app.put('/api/pins', async (c) => {
   const body = await readJson(c)
@@ -3329,7 +3170,7 @@ app.put('/api/pins', async (c) => {
       // 固定的旅行当成你确认过的(src = user):以后重算旅行时按日期重叠接着用这一条,ID 不变,固定不会丢(自动的旅行起止日一变就换 ID)
       db.prepare(`UPDATE trips SET src = 'user' WHERE src = 'auto' AND 'trip:' || id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids)),
     ])
-    return c.json({ success: true, pins: await readPins(db) })
+    return c.json({ success: true })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }
@@ -3351,7 +3192,7 @@ app.put('/api/pins/cover', async (c) => {
     }
     const r = await db.prepare('UPDATE pins SET cover_id = ?2 WHERE id = ?1').bind(id, assetId).run()
     if (!r.meta.changes) return c.json({ success: false, error: '没有固定这个集合' }, 404)
-    return c.json({ success: true, pins: await readPins(db) })
+    return c.json({ success: true })
   } catch (error) {
     return c.json({ success: false, error: String(error) }, 500)
   }

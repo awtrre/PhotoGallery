@@ -3,7 +3,7 @@
 // 所有标签页都通过 BroadcastChannel 问它(见 protocol.ts);同步也只在这里做。
 // ---------------------------------------------------------------------------
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm'
-import { Store, type Db, type Groups, type Op, type Rec, type ServerLists } from './core'
+import { Store, type Db, type Op, type Rec, type SyncLists } from './core'
 import { CHANNEL, type Message, type Request } from './protocol'
 
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -30,7 +30,7 @@ const ch = new BroadcastChannel(CHANNEL)
 const post = (m: Message) => ch.postMessage(m)
 
 // ---------- 同步 ----------
-type Page = { success: boolean; items: Rec[]; more: boolean; deleted: string[]; del: number; g: number; groups?: Groups; l: number; lists?: ServerLists }
+type Page = { success: boolean; items: Rec[]; more: boolean; deleted: string[]; del: number; l: number; lists?: SyncLists }
 let syncing: Promise<void> | null = null
 let again = false
 /** 同步一次;正在同步时再要求,等这次完了再来一次 */
@@ -60,7 +60,7 @@ async function syncOnce() {
   try {
     for (;;) {
       const c = store.cursor()
-      const params = new URLSearchParams({ rev: String(c.rev), id: c.id, del: String(c.del), g: String(c.g), l: String(c.l) })
+      const params = new URLSearchParams({ rev: String(c.rev), id: c.id, del: String(c.del), l: String(c.l) })
       const res = await fetch(`${BASE}/api/sync?${params}`, { cache: 'no-store' })
       const data = (await res.json().catch(() => null)) as Page | null
       if (!res.ok || !data?.success) throw new Error(`sync ${res.status}`)
