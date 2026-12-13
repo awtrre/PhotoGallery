@@ -53,7 +53,7 @@ const RAMP_MS = 40
 const RAMP_OTHER = [0.5, OVERSCAN_OTHER] // 当前档走完后,另外两档也分两步挂;走完时什么都不用再挂(不然最后一下新挂的格子是同步解码,又卡一截)
 const RAMP_STEPS = RAMP.length + RAMP_OTHER.length
 const OVERSCAN_SCRUB = 0.5 // 拖滚动条时一下跳很远,多渲染的几屏马上又用不上:只留半屏,每次跳过去要挂的格子少很多
-/** 手机 / 平板:内存上限低(添加到主屏的 Web App 更低,超了整页被系统杀掉),预加载池和提前解码的张数都少一些 */
+/** 手机 / 平板:内存上限低(添加到主屏的 Web App 更低,超了整页被系统杀掉),预加载池的张数少一些,而且只下载不提前解码 */
 const MOBILE = typeof navigator !== 'undefined' && (/iPhone|iPad|iPod|Android/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1))
 const POOL_MAX = MOBILE ? 200 : 500 // 预加载池最多持有多少张(每张解码后近 1MB)
 const PRELOAD_NEAR = MOBILE ? 100 : 160 // 离视口最近的多少张提前下载解码
@@ -73,11 +73,18 @@ function preload(url: string) {
   }
   const img = new Image()
   img.decoding = 'async'
-  img.src = url
-  img
-    .decode()
-    .then(() => loadedThumbs.add(url))
-    .catch(() => {})
+  if (MOBILE) {
+    // 手机上只下载不解码:Safari 给解码图片的内存很小,提前解好上百张会把屏幕上格子的解码结果挤掉,
+    // 被挤掉的格子下次重画时先空一下再出图(看着在闪)。下载好了,滑到时解码一张很快
+    img.onload = () => loadedThumbs.add(url)
+    img.src = url
+  } else {
+    img.src = url
+    img
+      .decode()
+      .then(() => loadedThumbs.add(url))
+      .catch(() => {})
+  }
   preloadPool.set(url, img)
   if (preloadPool.size > POOL_MAX) {
     const oldest = preloadPool.keys().next().value
@@ -247,12 +254,10 @@ function preloadPreview(url: string) {
   new Image().src = url
 }
 
-const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fast }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean; /** 拖滚动条中:缩略图后台解码(平时同步解码是为了滑回来时不闪,拖滚动条时一下挂上一大片,同步解码会卡住) */ fast: boolean }) {
+const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean }) {
   // 点一下打开;按住不动弹出长按菜单(onLongPress 没传就没有长按)。长按松手后浏览器补的那个 click 会被吞掉
   const press = useLongPress((el) => onLongPress?.(item, el.getBoundingClientRect()), () => onOpen(item))
   const [loaded, setLoaded] = useState(() => loadedThumbs.has(item.thumb))
-  // 解码方式按挂上时定:之后 fast 变了也不改(不然换栏结束时所有格子都要改一次属性)
-  const [decoding] = useState<'async' | 'sync'>(fast ? 'async' : 'sync')
 
   const handleLoad = useCallback(() => {
     loadedThumbs.add(item.thumb)
@@ -291,7 +296,8 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
         src={item.thumb}
         alt=""
         draggable={false}
-        decoding={decoding}
+        // 后台解码:同步解码时一下挂上几百个格子,主线程被解码占满,滑动和换栏都卡
+        decoding="async"
         onLoad={handleLoad}
         className={`h-full w-full object-cover ${loaded ? 'opacity-100' : 'opacity-0 transition-opacity duration-150'}`}
       />
@@ -310,7 +316,6 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
     </button>
   )
 },
-// fast 只在挂上时用一次(决定 decoding),之后变了不用重渲染:不然放完打开动画 / 换完栏那一下,几百个格子一起重渲染,主线程卡一大截
 (a, b) => a.item === b.item && a.p === b.p && a.onOpen === b.onOpen && a.onLongPress === b.onLongPress && a.hidden === b.hidden && a.mark === b.mark)
 
 type ViewState = {
@@ -957,7 +962,6 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
   }, [thin, ramp])
   const step = thin ? 0 : ramp
   const ramping = step < RAMP_STEPS
-  const fastTiles = scrubbing || pinchMode !== 'normal' || ramping
 
   // 计算 2、4、6 三个图层的可见图片索引
   const visibleMap = useMemo(() => {
@@ -1435,7 +1439,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
             >
               {visibleMap[c].map((i) => {
                 const it = items[i]!
-                return <Tile key={it.id} item={it} p={layouts[c].pos[i]} onOpen={openTile} onLongPress={onLongPress && longPressTile} hidden={it.id === hiddenId} mark={!!selected?.has(it.id)} fast={fastTiles} />
+                return <Tile key={it.id} item={it} p={layouts[c].pos[i]} onOpen={openTile} onLongPress={onLongPress && longPressTile} hidden={it.id === hiddenId} mark={!!selected?.has(it.id)} />
               })}
             </div>
           )
