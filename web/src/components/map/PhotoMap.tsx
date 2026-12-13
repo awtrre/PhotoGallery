@@ -481,7 +481,7 @@ export default forwardRef<PhotoMapHandle, Props>(function PhotoMap({ items, cent
       {/* maplibre 的样式会把容器设成 position: relative,这里写在 style 上才能铺满 */}
       <div ref={box} style={{ position: 'absolute', inset: 0 }} />
       {/* 换地点时的旧地图截图:新地方的瓦片画好之前盖着,画好了渐隐 */}
-      {shot && <img src={shot} alt="" draggable={false} onTransitionEnd={() => setShot(null)} className="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300" style={{ opacity: shotOn ? 1 : 0 }} />}
+      {shot && <img decoding="async" src={shot} alt="" draggable={false} onTransitionEnd={() => setShot(null)} className="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300" style={{ opacity: shotOn ? 1 : 0 }} />}
       {/* 地图数据的署名(OpenStreetMap 要求注明),放在右下角,很小 */}
       {interactive && (
         <span className="pointer-events-none absolute right-3 text-[10px] text-black/40 dark:text-white/40" style={{ bottom: 'calc(env(safe-area-inset-bottom) + 6px)' }}>

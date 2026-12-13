@@ -259,7 +259,7 @@ export default function MapGroup({
         <div ref={trCover} className="pointer-events-none absolute z-[90] overflow-hidden bg-black/[0.05] dark:bg-white/10" style={{ display: 'none' }}>
           {/* 底下垫一张 canvas 画的同一张缩略图(见 PaintedThumb):手机 Safari 新插进来的 <img> 动画开头有时没画出来,封面是白的 */}
           {cover && <PaintedThumb src={cover} />}
-          {cover && <img src={cover} alt="" draggable={false} className="relative h-full w-full object-cover" />}
+          {cover && <img decoding="async" src={cover} alt="" draggable={false} className="relative h-full w-full object-cover" />}
           <span data-cover-label className="hidden" />
         </div>
       }

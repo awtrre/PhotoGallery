@@ -49,7 +49,7 @@ export function PersonEditSheet({
         {(dismiss) => (
           <div className="flex flex-col items-center">
             <EditCover onChange={() => setLayer('cover')}>
-              {cover ? <img src={cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} /> : <FaceThumb crop={person.cover} radius={0} />}
+              {cover ? <img decoding="async" src={cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} /> : <FaceThumb crop={person.cover} radius={0} />}
             </EditCover>
             <EditPill onClick={() => setLayer('review')}>Review Photos</EditPill>
             <NameField
@@ -182,7 +182,7 @@ export function NewPersonSheet({ candidate, onSave, onClose, level = 2, autoFocu
         {(dismiss) => (
           <div className="flex flex-col items-center">
             <EditCover onChange={() => open('cover')}>
-              {cover ? <img src={cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} /> : <FaceThumb crop={candidate.cover} radius={0} />}
+              {cover ? <img decoding="async" src={cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} /> : <FaceThumb crop={candidate.cover} radius={0} />}
             </EditCover>
             <EditPill onClick={() => open('photos')}>Select Photos</EditPill>
             <NameField

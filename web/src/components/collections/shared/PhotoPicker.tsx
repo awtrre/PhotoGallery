@@ -181,7 +181,7 @@ function LibraryBody({ albumId, lock, ids, pick, count, changed, firstThumb, onC
       </Glass>
       {count > 0 && (
         <Glass highlight={false} className={`pointer-events-auto flex h-12 items-center gap-2 rounded-full pr-4 pl-2 text-black dark:text-white ${softShadow}`}>
-          {firstThumb && <img src={firstThumb} alt="" className="h-8 w-8 rounded-full object-cover" draggable={false} />}
+          {firstThumb && <img decoding="async" src={firstThumb} alt="" className="h-8 w-8 rounded-full object-cover" draggable={false} />}
           <span className="text-[16px] font-semibold">
             {count} {count === 1 ? 'Photo' : 'Photos'}
           </span>

@@ -49,7 +49,7 @@ const OVERSCAN_OTHER = 1 // 另外两档只在捏合时露出来,留 1 屏就够
 /** 打开动画中 / 刚放完时当前档多渲染几屏:一步一步加上去(见 ramp),走完这几步才回到平时(另外两档也挂上) */
 const RAMP = [0, 0.5, 1, 2, 3]
 const RAMP_MS = 40
-const RAMP_OTHER = [0.5, OVERSCAN_OTHER] // 当前档走完后,另外两档也分两步挂;走完时什么都不用再挂(不然最后一下新挂的格子是同步解码,又卡一截)
+const RAMP_OTHER = [0.5, OVERSCAN_OTHER] // 当前档走完后,另外两档也分两步挂;走完时什么都不用再挂(不然最后一下又挂一大批,又卡一截)
 const RAMP_STEPS = RAMP.length + RAMP_OTHER.length
 const OVERSCAN_SCRUB = 0.5 // 拖滚动条时一下跳很远,多渲染的几屏马上又用不上:只留半屏,每次跳过去要挂的格子少很多
 /** 手机 / 平板:内存上限低(添加到主屏的 Web App 更低,超了整页被系统杀掉),预加载池和提前解码的张数都少一些 */
@@ -246,12 +246,10 @@ function preloadPreview(url: string) {
   new Image().src = url
 }
 
-const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fast }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean; /** 拖滚动条中:缩略图后台解码(平时同步解码是为了滑回来时不闪,拖滚动条时一下挂上一大片,同步解码会卡住) */ fast: boolean }) {
+const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark }: { item: Item; p: Pos; onOpen: (item: Item) => void; onLongPress?: (item: Item, rect: DOMRect) => void; hidden: boolean; mark: boolean }) {
   // 点一下打开;按住不动弹出长按菜单(onLongPress 没传就没有长按)。长按松手后浏览器补的那个 click 会被吞掉
   const press = useLongPress((el) => onLongPress?.(item, el.getBoundingClientRect()), () => onOpen(item))
   const [loaded, setLoaded] = useState(() => loadedThumbs.has(item.thumb))
-  // 解码方式按挂上时定:之后 fast 变了也不改(不然换栏结束时所有格子都要改一次属性)
-  const [decoding] = useState<'async' | 'sync'>(fast ? 'async' : 'sync')
 
   const handleLoad = useCallback(() => {
     loadedThumbs.add(item.thumb)
@@ -275,7 +273,9 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
         visibility: hidden ? 'hidden' : undefined,
         width: p.w,
         height: p.h,
-        transform: `translate3d(${p.x}px, ${p.y}px, 0)`,
+        // 平面位移(不要 translate3d):3D 位移会让 Safari 给每个格子单独开一个合成层,几百个格子时它画不过来,
+        // 快速滑动会有整块变黑、旧画面残影。Chrome 会自动合并,看不出区别
+        transform: `translate(${p.x}px, ${p.y}px)`,
         ['--r' as string]: 'var(--tile-radius, 8px)', // 连续圆角(index.css 的 sq)
       }}
     >
@@ -289,7 +289,8 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
         src={item.thumb}
         alt=""
         draggable={false}
-        decoding={decoding}
+        // 后台解码:同步解码时滑动一下挂上几百个格子,iPhone 上主线程被解码占满,新格子挂不上来,露出大片黑色
+        decoding="async"
         onLoad={handleLoad}
         className={`h-full w-full object-cover ${loaded ? 'opacity-100' : 'opacity-0 transition-opacity duration-150'}`}
       />
@@ -308,7 +309,6 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark, fa
     </button>
   )
 },
-// fast 只在挂上时用一次(决定 decoding),之后变了不用重渲染:不然放完打开动画 / 换完栏那一下,几百个格子一起重渲染,主线程卡一大截
 (a, b) => a.item === b.item && a.p === b.p && a.onOpen === b.onOpen && a.onLongPress === b.onLongPress && a.hidden === b.hidden && a.mark === b.mark)
 
 type ViewState = {
@@ -950,7 +950,6 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
   }, [thin, ramp])
   const step = thin ? 0 : ramp
   const ramping = step < RAMP_STEPS
-  const fastTiles = scrubbing || pinchMode !== 'normal' || ramping
 
   // 计算 2、4、6 三个图层的可见图片索引
   const visibleMap = useMemo(() => {
@@ -1018,7 +1017,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
       const node = layerRefs.current[c]
       if (!node) continue
       node.style.transition = 'none'
-      node.style.transform = 'translate3d(0px, 0px, 0) scale(1)'
+      node.style.transform = '' // 静止时整层不单独合成(同上,Safari 画不过来);捏合时才在 applyPinchDOM 里提升
       node.style.willChange = ''
       node.style.setProperty('--tile-radius', `${radiusOf(square, c)}px`)
       if (c === activeCols) {
@@ -1428,7 +1427,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
             >
               {visibleMap[c].map((i) => {
                 const it = items[i]!
-                return <Tile key={it.id} item={it} p={layouts[c].pos[i]} onOpen={onOpen} onLongPress={onLongPress} hidden={it.id === hiddenId} mark={!!selected?.has(it.id)} fast={fastTiles} />
+                return <Tile key={it.id} item={it} p={layouts[c].pos[i]} onOpen={onOpen} onLongPress={onLongPress} hidden={it.id === hiddenId} mark={!!selected?.has(it.id)} />
               })}
             </div>
           )

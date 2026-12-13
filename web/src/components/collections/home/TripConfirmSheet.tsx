@@ -70,7 +70,7 @@ export default function TripConfirmSheet({
         {(dismiss) => (
           <div className="flex flex-col items-center">
             <EditCover onChange={() => open('cover')} className={shown ? 'bg-black/[0.06] dark:bg-white/10' : EMPTY_COVER}>
-              {shown && <img src={shown} alt="" className="h-full w-full object-cover" draggable={false} />}
+              {shown && <img decoding="async" src={shown} alt="" className="h-full w-full object-cover" draggable={false} />}
             </EditCover>
             {/* 和新建相册一样:Select Photos(在这次旅行的照片里取消勾选不要的) */}
             <EditPill onClick={() => open('photos')}>Select Photos</EditPill>

@@ -113,7 +113,7 @@ export default function AlbumEditSheet({
       {() => (
         <div className="flex flex-col items-center">
           <EditCover onChange={() => !busy && openCover()} className={shown ? 'bg-black/[0.06] dark:bg-white/10' : EMPTY_COVER}>
-            {shown && <img src={shown} alt="" className="h-full w-full object-cover" draggable={false} />}
+            {shown && <img decoding="async" src={shown} alt="" className="h-full w-full object-cover" draggable={false} />}
           </EditCover>
           <EditPill onClick={() => !busy && setPicker('add')}>Select Photos</EditPill>
           {/* 名字:可以不写,不写就叫 Untitled */}

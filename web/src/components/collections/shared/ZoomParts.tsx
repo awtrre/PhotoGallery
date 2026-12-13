@@ -20,7 +20,7 @@ export function ZoomCover({ cover, face }: { cover: RefObject<HTMLDivElement | n
       ) : (
         <>
           {face.cover && <PaintedThumb src={face.cover.thumb} />}
-          {face.cover && <img src={face.cover.thumb} alt="" draggable={false} className="relative h-full w-full object-cover" />}
+          {face.cover && <img decoding="async" src={face.cover.thumb} alt="" draggable={false} className="relative h-full w-full object-cover" />}
         </>
       )}
       <span data-cover-label className="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/45 to-transparent font-medium text-white">

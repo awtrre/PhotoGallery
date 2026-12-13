@@ -181,7 +181,7 @@ function StripThumb({ src }: { src: string }) {
       src={src}
       alt=""
       draggable={false}
-      decoding="sync"
+      decoding="async"
       ref={(n) => {
         if (n && !ok && n.complete && n.naturalWidth) setOk(true)
       }}
@@ -253,7 +253,7 @@ function Slide({
   return (
     <div data-slide={i} className="pointer-events-none absolute inset-0 will-change-transform">
       <div data-frame className="sq absolute overflow-hidden" style={{ left: 0, top: 0, width: 0, height: 0 }}>
-        <img src={item.thumb} alt="" draggable={false} decoding="sync" className="absolute inset-0 h-full w-full object-cover" />
+        <img src={item.thumb} alt="" draggable={false} decoding="async" className="absolute inset-0 h-full w-full object-cover" />
         <img
           src={item.preview}
           alt=""

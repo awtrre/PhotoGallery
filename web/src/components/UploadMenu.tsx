@@ -87,7 +87,7 @@ const GRAY = 'text-black/45 dark:text-white/50'
 function Thumb({ task }: { task: UploadTask }) {
   return (
     <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-black/10 dark:bg-white/15">
-      {task.preview && <img src={task.preview} alt="" className="h-full w-full object-cover" />}
+      {task.preview && <img decoding="async" src={task.preview} alt="" className="h-full w-full object-cover" />}
       {task.kind === 'zip' && (
         <div className={`absolute inset-0 grid place-items-center ${GRAY}`}>
           <Svg size={22} width={1.7}>

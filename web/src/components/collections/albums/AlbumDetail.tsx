@@ -346,7 +346,7 @@ export default function AlbumDetail({
             ) : (
               <>
                 {album.cover && <PaintedThumb src={album.cover.thumb} />}
-                {album.cover && <img src={album.cover.thumb} alt="" draggable={false} className="relative h-full w-full object-cover" />}
+                {album.cover && <img decoding="async" src={album.cover.thumb} alt="" draggable={false} className="relative h-full w-full object-cover" />}
               </>
             )}
             {/* 和封面上一样的名字 + 渐变阴影,字号、边距在 showCover 里按缩放比例换算 */}
@@ -500,7 +500,7 @@ export default function AlbumDetail({
           />
         ) : (
         <div className="flex items-center gap-3 px-2.5 py-2">
-          <span className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-black/[0.06] dark:bg-white/10">{album.cover?.crop ? <FaceCover crop={album.cover.crop} /> : album.cover && <img src={album.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
+          <span className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-black/[0.06] dark:bg-white/10">{album.cover?.crop ? <FaceCover crop={album.cover.crop} /> : album.cover && <img decoding="async" src={album.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
           <span className="min-w-0 flex-1">
             {/* 人物没命名时写 Unnamed */}
             <span className="block truncate text-[17px] leading-tight font-semibold">{album.name || 'Unnamed'}</span>

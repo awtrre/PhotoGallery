@@ -39,10 +39,11 @@ self.addEventListener('activate', (e) => {
   )
 })
 
-const stamp = async (res) => {
+// 存进缓存时记下时间(判断老了没有)。直接接着原响应的数据流,不用先把整张图读出来
+const stamp = (res) => {
   const headers = new Headers(res.headers)
   headers.set('x-sw-at', String(Date.now()))
-  return new Response(await res.blob(), { status: res.status, statusText: res.statusText, headers })
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
 }
 
 async function trim(cache, max) {
@@ -50,30 +51,50 @@ async function trim(cache, max) {
   for (let i = 0; i < keys.length - max; i++) await cache.delete(keys[i])
 }
 
-/** 照片小图:存着就用(老了在后台更新),没有就取来存上 */
-async function image(req, name, max) {
-  const cache = await caches.open(name)
+const opened = new Map()
+const open = (name) => {
+  if (!opened.has(name)) opened.set(name, caches.open(name))
+  return opened.get(name)
+}
+
+/** 照片小图:存着就用(老了在后台更新),没有就取来存上。
+ *  取回来的图马上交给页面,存进缓存放在后台(e.waitUntil)做:不要等存完才显示(Safari 写缓存慢,等着存完图片会明显晚出来) */
+async function image(e, name, max) {
+  const req = e.request
+  const cache = await open(name)
   const hit = await cache.match(req)
   const refresh = async () => {
     const res = await fetch(req)
-    if (res.status === 200) {
-      await cache.put(req, await stamp(res.clone()))
-      if (max) await trim(cache, max)
-    }
+    if (res.status === 200)
+      e.waitUntil(
+        (async () => {
+          await cache.put(req, stamp(res.clone()))
+          if (max) await trim(cache, max)
+        })().catch(() => {}),
+      )
     return res
   }
   if (hit) {
-    if (Date.now() - Number(hit.headers.get('x-sw-at') || 0) > STALE_MS) refresh().catch(() => {})
+    if (Date.now() - Number(hit.headers.get('x-sw-at') || 0) > STALE_MS) e.waitUntil(refresh().catch(() => {}))
     return hit
   }
   return refresh()
 }
 
-/** 单页应用:所有页面都是同一个 index.html。存着就直接用;还没存(install 时没取到)才走网络并存上 */
+/** 存着的页面要的程序文件都在缓存里才能用:不然(发布过新版、回退过版本)页面加载不了程序,整页白屏 */
+async function complete(page) {
+  const html = await page.clone().text()
+  const files = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1])
+  const c = await caches.open(ASSETS)
+  for (const f of files) if (!(await c.match(f, { ignoreSearch: true }))) return false
+  return true
+}
+
+/** 单页应用:所有页面都是同一个 index.html。存着(而且要的程序文件都在)就直接用;否则走网络并存上 */
 async function page(req) {
   const cache = await caches.open(PAGE)
   const saved = await cache.match('/')
-  if (saved) return saved
+  if (saved && (await complete(saved))) return saved
   const res = await fetch(req)
   if (res.ok && !res.redirected && (res.headers.get('content-type') || '').includes('text/html')) cache.put('/', res.clone()).catch(() => {})
   return res
@@ -94,13 +115,15 @@ self.addEventListener('fetch', (e) => {
         const hit = await c.match(req, { ignoreSearch: true })
         if (hit) return hit
         const res = await fetch(req)
+        // 服务器上没有这个文件时会回首页(单页应用的兜底):那不是程序文件,不能存,也不能当程序交给页面
+        if ((res.headers.get('content-type') || '').includes('text/html')) return new Response('', { status: 404 })
         if (res.status === 200) c.put(req, res.clone()).catch(() => {})
         return res
       }),
     )
   }
   if (req.headers.has('range')) return
-  if (p.startsWith('/media/Photos/_app/thumb/')) return e.respondWith(image(req, THUMBS, 0))
-  if (p.startsWith('/media/Photos/_app/preview/')) return e.respondWith(image(req, PREVIEWS, PREVIEW_MAX))
+  if (p.startsWith('/media/Photos/_app/thumb/')) return e.respondWith(image(e, THUMBS, 0))
+  if (p.startsWith('/media/Photos/_app/preview/')) return e.respondWith(image(e, PREVIEWS, PREVIEW_MAX))
 })
 
