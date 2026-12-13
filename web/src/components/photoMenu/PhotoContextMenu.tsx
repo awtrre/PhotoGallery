@@ -176,24 +176,25 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
             ref={floating}
             data-fly
             className={`${tappable ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'} absolute overflow-hidden bg-neutral-200 will-change-transform dark:bg-neutral-900`}
-            onClick={(e) => {
+            // 手指抬起就算点(tapProps):iOS 判断"点下去时页面有东西冒出来"(比如预览图刚加载好淡入)就把这一下当成悬停,不发 click,
+            // 看起来就是点了打不开 / 勾不上。网格格子不这么做:手指按住停下滚动再抬起,iOS 不算点,tapProps 会算
+            // eslint-disable-next-line react-hooks/refs -- 只在点到时调用,不是在渲染时读 ref
+            {...tapProps(() => {
               if (!box) return
               if (variant === 'preview') {
                 // 选照片页:先打上勾,照片再缩回格子(格子上的勾跟着露出来)
                 if (!onPick) return
-                e.stopPropagation()
                 onPick(item)
                 close()
                 return
               }
               if (!onOpen || opening !== 'no') return
-              e.stopPropagation()
               setOpening('opening')
               const launch = () => setOpening((o) => (o === 'opening' ? 'launched' : o))
               window.addEventListener(VIEWER_START, launch, { once: true })
               stopWaiting.current = () => window.removeEventListener(VIEWER_START, launch)
               onOpen(item, { x: box.left + photo.left, y: box.top + photo.top, w: photo.width, h: photo.height, r: 22 })
-            }}
+            })}
             style={{
               ...g,
               visibility: ready && opening !== 'launched' ? undefined : 'hidden',
