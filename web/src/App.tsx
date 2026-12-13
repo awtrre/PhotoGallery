@@ -1,5 +1,5 @@
 import { syncStore } from './lib/photoStore'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App, Glass } from 'konsta/react'
 import PhotoGrid, { type PhotoGridHandle, type TileRect } from './components/PhotoGrid'
 import FilterMenu from './components/FilterMenu'
@@ -191,10 +191,13 @@ export default function Shell() {
   const searchTab = useRef<Tab | null>(null)
   const total = photos.total
 
-  // 网格当前可见照片的日期范围;null = 在最顶部,这时副标题显示总数
-  const [range, setRange] = useState<[number, number] | null>(null)
-
-  const subtitle = range ? formatRange(range[0], range[1]) : total != null ? itemsLabel(total) : undefined
+  // 网格当前可见照片的日期范围交给标题栏自己存(LibraryHeader):滑动时只有标题栏重新渲染,
+  // 不然每滑一段整个 App(Collections 页、网格里几百个格子)都跟着重新渲染一遍,Safari 上滑动明显卡
+  const showRange = useRef<(r: [number, number] | null) => void>(() => {})
+  const onVisibleRange = useCallback((r: [number, number] | null) => showRange.current(r), [])
+  const bindRange = useCallback((fn: (r: [number, number] | null) => void) => {
+    showRange.current = fn
+  }, [])
 
 
   const footer = photos.error ? (
@@ -227,7 +230,7 @@ export default function Shell() {
             }}
             onLongPress={photoMenu.onLongPress}
             footer={footer}
-            onVisibleRange={setRange}
+            onVisibleRange={onVisibleRange}
             square={opts.square}
             onColsChange={setCols}
           />
@@ -251,39 +254,37 @@ export default function Shell() {
         />
 
         {/* 标题栏:固定在最顶端,不随内容滚动 */}
-        {tab === 'library' && (
-          <Header
-            title="Library"
-            subtitle={subtitle}
-            overlay={range !== null}
-            right={
-              <div className="flex items-center gap-2">
-                <Glass
-                  component="button"
-                  highlight={false}
-                  className={`grid h-11 w-11 place-items-center rounded-full text-black dark:text-white ${softShadow}`}
-                  aria-label="Sort and filter"
-                  onClick={() => {
-                    setMenuOpen((o) => !o)
-                    setUploadOpen(false)
-                  }}
-                >
-                  <MenuIcon />
-                </Glass>
-                <UploadButton
-                  tasks={uploader.tasks}
-                  pending={uploader.pending}
-                  onFiles={uploader.add}
-                  onPanel={() => {
-                    setUploadOpen((o) => !o)
-                    setMenuOpen(false)
-                  }}
-                  onApply={applyUploads}
-                />
-              </div>
-            }
-          />
-        )}
+        <LibraryHeader
+          visible={tab === 'library'}
+          total={total}
+          bind={bindRange}
+          right={
+            <div className="flex items-center gap-2">
+              <Glass
+                component="button"
+                highlight={false}
+                className={`grid h-11 w-11 place-items-center rounded-full text-black dark:text-white ${softShadow}`}
+                aria-label="Sort and filter"
+                onClick={() => {
+                  setMenuOpen((o) => !o)
+                  setUploadOpen(false)
+                }}
+              >
+                <MenuIcon />
+              </Glass>
+              <UploadButton
+                tasks={uploader.tasks}
+                pending={uploader.pending}
+                onFiles={uploader.add}
+                onPanel={() => {
+                  setUploadOpen((o) => !o)
+                  setMenuOpen(false)
+                }}
+                onApply={applyUploads}
+              />
+            </div>
+          }
+        />
 
         {/* 右上角菜单:排序、筛选、显示选项 */}
         <FilterMenu open={menuOpen && tab === 'library'} onClose={() => setMenuOpen(false)} options={opts} onChange={patchOpts} cols={cols} onZoom={(d) => gridRef.current?.zoom(d)} />
@@ -360,4 +361,16 @@ export default function Shell() {
       </div>
     </App>
   )
+}
+
+/** Library 的标题栏:副标题是网格当前可见照片的日期范围(在最顶部时是总数)。范围存在这里,滑动时只重新渲染标题栏 */
+function LibraryHeader({ visible, total, bind, right }: { visible: boolean; total: number | null | undefined; bind: (fn: (r: [number, number] | null) => void) => void; right: React.ReactNode }) {
+  const [range, setRange] = useState<[number, number] | null>(null)
+  useLayoutEffect(() => {
+    bind(setRange)
+    return () => bind(() => {})
+  }, [bind])
+  if (!visible) return null
+  const subtitle = range ? formatRange(range[0], range[1]) : total != null ? itemsLabel(total) : undefined
+  return <Header title="Library" subtitle={subtitle} overlay={range !== null} right={right} />
 }

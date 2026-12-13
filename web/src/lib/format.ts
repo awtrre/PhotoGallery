@@ -1,3 +1,13 @@
+/** 按 UTC 格式化日期(英文)。格式器按选项存起来重复用:每次 toLocaleDateString 都要新建一个,Safari 上很慢
+ *  (Collections 页每次渲染要格式化几十个日期,录制里占了 Safari 主线程脚本时间的五分之一) */
+const fmts = new Map<string, Intl.DateTimeFormat>()
+export function utcDate(d: Date | number, o: Intl.DateTimeFormatOptions) {
+  const key = JSON.stringify(o)
+  let f = fmts.get(key)
+  if (!f) fmts.set(key, (f = new Intl.DateTimeFormat('en-US', { ...o, timeZone: 'UTC' })))
+  return f.format(d)
+}
+
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 /** 日期范围,按 UTC 显示(和 types.ts 里 takenAt 的约定一致):Oct 12–17, 2026 / Oct 30 – Nov 2, 2026 / Dec 30, 2025 – Jan 2, 2026 */
@@ -22,15 +32,15 @@ export function dayTitle(day: number, today: number) {
   if (day === today) return 'Today'
   if (day === today - 1) return 'Yesterday'
   const d = new Date(day * DAY_MS)
-  if (today - day < 7) return d.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) // Nov 26, 2026(和苹果的 Days 一样)
+  if (today - day < 7) return utcDate(d, { weekday: 'long' })
+  return utcDate(d, { month: 'short', day: 'numeric', year: 'numeric' }) // Nov 26, 2026(和苹果的 Days 一样)
 }
 
 /** 一次旅行的日期范围(和苹果相册一样):Jul 14 – 20, 2024;跨月 Jul 30 – Aug 2, 2024;跨年 Dec 30, 2024 – Jan 2, 2025;一天 Jul 14, 2024 */
 export function tripRange(start: number, end: number) {
   const a = new Date(start * DAY_MS)
   const b = new Date(end * DAY_MS)
-  const fmt = (d: Date, o: Intl.DateTimeFormatOptions) => d.toLocaleDateString('en-US', { ...o, timeZone: 'UTC' })
+  const fmt = utcDate
   if (start === end) return fmt(a, { month: 'short', day: 'numeric', year: 'numeric' })
   const y = a.getUTCFullYear() === b.getUTCFullYear()
   if (!y) return `${fmt(a, { month: 'short', day: 'numeric', year: 'numeric' })} – ${fmt(b, { month: 'short', day: 'numeric', year: 'numeric' })}`

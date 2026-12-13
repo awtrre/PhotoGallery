@@ -34,7 +34,7 @@ export function AlbumFace({ album, radius, font, label = true, wrap = false, pai
           ) : (
             <>
               {paint && album.cover && <PaintedThumb src={album.cover.thumb} />}
-              {album.cover && <img src={album.cover.thumb} alt="" draggable={false} decoding="async" className="pointer-events-none absolute inset-0 h-full w-full object-cover" />}
+              {album.cover && <img src={album.cover.thumb} alt="" draggable={false} decoding="sync" className="pointer-events-none absolute inset-0 h-full w-full object-cover" />}
             </>
           )}
         </>

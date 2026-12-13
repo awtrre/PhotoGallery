@@ -37,7 +37,7 @@ function AlbumLine({ album, onPick }: { album: AlbumRef; onPick: () => void }) {
   const tap = useTap(onPick)
   return (
     <button type="button" className="flex w-full items-center gap-4 border-b border-black/10 py-3 text-left last:border-b-0 dark:border-white/15" {...tap}>
-      <span className="sq-12 h-16 w-16 shrink-0 overflow-hidden bg-gradient-to-b from-[#ececf0] to-[#9a9aa1] dark:from-[#3b3b3f] dark:to-[#1c1c1e]">{album.cover && <img decoding="async" src={album.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
+      <span className="sq-12 h-16 w-16 shrink-0 overflow-hidden bg-gradient-to-b from-[#ececf0] to-[#9a9aa1] dark:from-[#3b3b3f] dark:to-[#1c1c1e]">{album.cover && <img src={album.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
       <span className="min-w-0 flex-1 truncate text-[19px]">{album.name}</span>
     </button>
   )
@@ -60,7 +60,7 @@ export default function IncludedIn({ albums, onOpenAlbum }: { albums: AlbumRef[]
   return (
     <>
       <button type="button" className={`mt-4 flex w-full items-center gap-3 p-2.5 text-left ${CARD}`} {...tap}>
-        <span className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-neutral-300 dark:bg-neutral-700">{first.cover && <img decoding="async" src={first.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
+        <span className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-neutral-300 dark:bg-neutral-700">{first.cover && <img src={first.cover.thumb} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
         <span className={`flex min-w-0 items-center gap-1.5 text-[15px] ${GRAY}`}>
           <span className="shrink-0 whitespace-nowrap">Included in</span>
           <span className="min-w-0 truncate font-medium text-black dark:text-white">{many ? `${albums.length} albums` : first.name}</span>

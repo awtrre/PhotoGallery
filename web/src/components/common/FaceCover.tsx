@@ -94,7 +94,7 @@ export default function FaceCover({ crop, paint = false, lazy = false }: { crop:
   return (
     <span ref={ref} className="pointer-events-none absolute inset-0 overflow-hidden">
       {paint && <PaintedThumb src={crop.thumb} className={cls} style={st ?? undefined} />}
-      <img src={crop.thumb} alt="" draggable={false} decoding="async" loading={lazy ? 'lazy' : undefined} className={cls} style={st ?? undefined} />
+      <img src={crop.thumb} alt="" draggable={false} decoding={lazy ? 'async' : 'sync'} loading={lazy ? 'lazy' : undefined} className={cls} style={st ?? undefined} />
       {near && enough === false && (
         <img
           src={crop.preview}

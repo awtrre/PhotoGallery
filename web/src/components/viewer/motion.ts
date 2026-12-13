@@ -1,4 +1,5 @@
 // 查看器用到的动画、几何和格式化小工具(不依赖 React)
+import { utcDate } from '../../lib/format'
 
 export const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n))
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t
@@ -120,7 +121,7 @@ export function dayTitle(ms: number): string {
   if (dayDiff > 1 && dayDiff < 7) return weekdayName(ms)
   // 月份写全称(December 5);今年的不带年份
   const thisYear = new Date(ms).getUTCFullYear() === new Date(nowWall).getUTCFullYear()
-  return new Date(ms).toLocaleDateString('en-US', { month: 'long', day: 'numeric', ...(thisYear ? {} : { year: 'numeric' }), timeZone: 'UTC' })
+  return utcDate(ms, { month: 'long', day: 'numeric', ...(thisYear ? {} : { year: 'numeric' }) })
 }
 
 export const formatBytes = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`)

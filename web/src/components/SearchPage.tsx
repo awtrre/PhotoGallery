@@ -341,7 +341,7 @@ export default function SearchPage({ onClose, onOpenPhoto, onShowInLibrary, onOp
                         setQ(r.q)
                       }}
                     >
-                      <img decoding="async" src={r.thumb} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
+                      <img src={r.thumb} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
                       <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/60 to-transparent px-3 pt-6 pb-2.5 text-[17px] leading-tight font-medium text-white">
                         <span className="line-clamp-2 break-all">“{r.q}”</span>
                       </span>

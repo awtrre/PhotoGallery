@@ -217,7 +217,7 @@ export default function MapCover({ coverId }: { coverId?: string }) {
     <>
       {/* 第一次画好时在照片上渐显,换主题 / 换照片时在旧地图上渐显,显完把底下撤掉:圆角边上不会透出一圈浅色 */}
       {fading &&
-        (below ? <img src={below} alt="" draggable={false} decoding="async" className="pointer-events-none absolute inset-0 h-full w-full object-cover" /> : under)}
+        (below ? <img src={below} alt="" draggable={false} decoding="sync" className="pointer-events-none absolute inset-0 h-full w-full object-cover" /> : under)}
       <div
         key={shot.url}
         className="pointer-events-none absolute inset-0"
@@ -228,7 +228,7 @@ export default function MapCover({ coverId }: { coverId?: string }) {
         }}
       >
         <style>{'@keyframes mapcover-in{from{opacity:0}to{opacity:1}}'}</style>
-        <img src={shot.url} alt="" draggable={false} decoding="async" className="absolute inset-0 h-full w-full object-cover" />
+        <img src={shot.url} alt="" draggable={false} decoding="sync" className="absolute inset-0 h-full w-full object-cover" />
       </div>
     </>
   )

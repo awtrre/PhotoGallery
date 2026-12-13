@@ -182,7 +182,6 @@ export default function LockScreen({
     <div ref={rootRef} className={`fixed inset-0 z-[1000] overflow-hidden bg-neutral-600 text-white select-none dark:bg-neutral-950 ${leaving ? 'pointer-events-none' : ''}`} style={{ willChange: leaving ? 'transform' : undefined }}>
       {/* 背景:后端给的是缩得很小的图,这里再放大、模糊;没取到就停在灰底 */}
       <img
-        decoding="async"
         src={wallpaperUrl}
         alt=""
         aria-hidden

@@ -204,9 +204,8 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
           >
             {/* 预览图完整加载好再盖到缩略图上(没好之前不显示,免得只画了一半) */}
             <PaintedThumb src={item.thumb} />
-            <img src={item.thumb} alt="" draggable={false} decoding="async" className="absolute inset-0 h-full w-full object-cover" />
+            <img src={item.thumb} alt="" draggable={false} decoding="sync" className="absolute inset-0 h-full w-full object-cover" />
             <img
-              decoding="async"
               src={item.preview}
               alt=""
               draggable={false}
