@@ -9,7 +9,7 @@ import type { AlbumSummary, Pin } from '../../../api/types'
 import AlbumTile, { type LongPressInfo, type OpenFrom } from '../albums/AlbumTile'
 import { pinFace } from './pins'
 
-/** 点 Collections 里的 "Pinned" 进来的页面:固定的集合排成两列大封面(和所有相册集页一样);右上角 Edit 打开编辑列表。右滑 / 返回键回 Collections */
+/** 点 Collections 里的 "Pinned" 进来的页面:固定的集合排成大封面网格(和所有相册集页一样);右上角 Edit 打开编辑列表。右滑 / 返回键回 Collections */
 export default function PinnedPage({
   pins,
   onBack,
@@ -36,7 +36,7 @@ export default function PinnedPage({
       <ScrollBar scroller={scroller} />
       <div ref={scroller} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'var(--grid-top)', paddingBottom: 'var(--grid-bottom)' }}>
         {pins.length > 0 ? (
-          <div className="grid grid-cols-2 gap-3 px-6">
+          <div className="cover-grid gap-3 px-6">
             {pins.map((p) => {
               const face = pinFace(p)
               return <AlbumTile key={p.id} album={face} size="fill" onOpen={(from) => onOpen(face, from)} onLongPress={(info) => onLongPress(face, info)} />

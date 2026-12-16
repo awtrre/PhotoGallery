@@ -25,7 +25,7 @@ export function FaceThumb({ crop, size, radius = 14, lazy = false }: { crop: Fac
 const keeperOf = (ps: Person[]) => [...ps].sort((a, b) => Number(b.isMe) - Number(a.isMe) || Number(!a.name) - Number(!b.name) || a.id - b.id)[0]
 
 /**
- * 点 Collections 里的 "People" 标题进来的页面(6.9,照苹果):两列封面("我"在最前,收藏的置顶),底下露出 Library / Collections。
+ * 点 Collections 里的 "People" 标题进来的页面(6.9,照苹果):封面网格("我"在最前,收藏的置顶),底下露出 Library / Collections。
  * 右上角 Edit 进选择模式:封面右下角打蓝勾,底栏 ♡(收藏)/ 选了几个人 / •••(Merge、Hide)。从右边滑进来,返回 / 从左往右滑时往右滑出去
  */
 export default function PeoplePage({
@@ -87,7 +87,7 @@ export default function PeoplePage({
     <div ref={root} data-layer="people" className="absolute inset-0 bg-white select-none dark:bg-black" style={{ WebkitTouchCallout: 'none' }}>
       <ScrollBar scroller={scroller} />
       <div ref={scroller} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'var(--grid-top)', paddingBottom: 'var(--grid-bottom)' }}>
-        <div className="grid grid-cols-2 gap-3 px-6">
+        <div className="cover-grid gap-3 px-6">
           {people.map((p) => (
             <div key={p.id} className="relative">
               <AlbumTile album={p} size="fill" onOpen={(from) => (selecting ? toggle(idOf(p)) : onOpen(p, from))} onLongPress={(info) => !selecting && onLongPress(p, info)} />

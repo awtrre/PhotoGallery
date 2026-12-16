@@ -11,7 +11,7 @@ import TripConfirmSheet from './TripConfirmSheet'
 import AlbumTile, { type LongPressInfo, type OpenFrom } from '../albums/AlbumTile'
 
 /**
- * 点 Collections 里的 "Trips" 标题进来的页面:所有旅行(两列大封面,新的在前),点进去是那几天的照片。
+ * 点 Collections 里的 "Trips" 标题进来的页面:所有旅行(大封面网格,新的在前),点进去是那几天的照片。
  * 下面是没有地点证据的"可能的旅行"(第 9.4 节):每张下面 Yes(是旅行,弹出确认面板:起名、选地点、取消勾选不属于这次旅行的照片)/ No(不是旅行,以后不再出现)。
  * 从右边滑进来,返回 / 从左往右滑时往右滑出去
  */
@@ -55,7 +55,7 @@ export default function TripsPage({
     <div ref={root} data-layer="trips" className="absolute inset-0 bg-white select-none dark:bg-black" style={{ WebkitTouchCallout: 'none' }}>
       <ScrollBar scroller={scroller} />
       <div ref={scroller} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'var(--grid-top)', paddingBottom: 'var(--grid-bottom)' }}>
-        <div className="grid grid-cols-2 gap-3 px-6">
+        <div className="cover-grid gap-3 px-6">
           {trips.map((t) => (
             <AlbumTile key={t.id} album={t} size="fill" onOpen={(from) => onOpen(t, from)} onLongPress={(info) => onLongPress(t, info)} />
           ))}
@@ -63,7 +63,7 @@ export default function TripsPage({
         {suspected.length > 0 && (
           <>
             <h2 className="mt-8 mb-3 px-6 text-[22px] font-bold text-black dark:text-white">Possible Trips</h2>
-            <div className="grid grid-cols-2 gap-x-3 gap-y-5 px-6">
+            <div className="cover-grid gap-x-3 gap-y-5 px-6">
               {suspected.map((t) => (
                 <div key={t.id}>
                   <AlbumTile album={t} size="fill" onOpen={(from) => onOpen(t, from)} onLongPress={(info) => onLongPress(t, info)} />

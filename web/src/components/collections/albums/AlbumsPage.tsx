@@ -15,7 +15,7 @@ import { menuSpot, type MenuSpot } from '../../common/menuSpot'
 
 /** 点 Collections 里的 "Albums" 进来的页面:所有相册集。
  *  顶上:返回、居中的标题、右边一个胶囊里放「加号」(新建相册)和「三个点」(Key Photo / List View、按修改时间或名字排序)。
- *  Key Photo = 两列大封面;List View = 一行一个。底部的标签栏照常显示 */
+ *  Key Photo = 大封面网格;List View = 一行一个。底部的标签栏照常显示 */
 export default function AlbumsPage({
   albums,
   loaded,
@@ -61,7 +61,7 @@ export default function AlbumsPage({
       <ScrollBar scroller={scroller} />
       <div ref={scroller} className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain" style={{ paddingTop: 'var(--grid-top)', paddingBottom: 'var(--grid-bottom)' }}>
         {albums.length > 0 && view === 'grid' && (
-          <div className="grid grid-cols-2 gap-3 px-6">
+          <div className="cover-grid gap-3 px-6">
             {albums.map((a) => (
               <AlbumTile key={a.id} album={a} size="fill" onOpen={(from) => onOpenAlbum(a, from)} onLongPress={(info) => onLongPress(a, info)} />
             ))}

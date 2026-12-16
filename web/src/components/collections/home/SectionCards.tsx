@@ -3,6 +3,7 @@ import { CheckIcon } from '../../icons'
 import { useLongPress } from '../../common/useLongPress'
 import { pillTile, type Pill } from './sections'
 import type { OpenFrom } from '../albums/AlbumTile'
+import { pageW } from '../albums/tileSize'
 const PILL_R = 8
 
 /** 灰色空状态卡片:左上角灰色图标,左下角标题和说明(和苹果相册里的 "No Trips Available" 一样) */
@@ -23,7 +24,7 @@ export function EmptyCard({ icon, heading, text }: { icon: ReactNode; heading: s
  *  onPick(Pinned 的选集合页):能选的(canPick)点了就选,不能选的灰掉;picked = 已经固定了,右边打勾、点了没反应 */
 export function PillGrid({ pills, onPick, canPick, picked, onOpen, onLongPress, pad = 'px-6' }: { pills: Pill[]; /** 左右边距(搜索页是 px-5) */ pad?: string; onPick?: (label: string) => void; canPick?: (label: string) => boolean; picked?: (label: string) => boolean; onOpen?: (label: string, from: OpenFrom) => void; /** 长按长条:浮起来出菜单(Pin / Unpin) */ onLongPress?: (pill: Pill, from: OpenFrom) => void }) {
   return (
-    <div data-hscroll className={`grid grid-flow-col grid-rows-3 gap-x-3 gap-y-2 overflow-x-auto overscroll-x-contain ${pad} [&::-webkit-scrollbar]:hidden`} style={{ gridAutoColumns: '57.5cqw', scrollbarWidth: 'none' }}>
+    <div data-hscroll className={`grid grid-flow-col grid-rows-3 gap-x-3 gap-y-2 overflow-x-auto overscroll-x-contain ${pad} [&::-webkit-scrollbar]:hidden`} style={{ gridAutoColumns: pageW(57.5, 374), scrollbarWidth: 'none' }}>
       {pills.map((p) => {
         const off = !!onPick && !canPick?.(p.label)
         const on = !!picked?.(p.label)
