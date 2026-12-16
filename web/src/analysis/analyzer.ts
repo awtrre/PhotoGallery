@@ -7,6 +7,7 @@
 
 import { api, ApiError } from '../api/client'
 import type { Item } from '../api/types'
+import { onSynced, storeSize } from '../lib/photoStore'
 import { ANALYSIS as A } from './config'
 import type { AnalysisOut, WorkerIn, WorkerOut } from './worker'
 
@@ -136,7 +137,7 @@ function patchRow(id: string, patch: Partial<Row>) {
   set({ rows: state.rows.map((r) => (r.id === id ? { ...r, ...patch } : r)) })
 }
 
-// 进度只在打开 App、打开面板、待分析取完时向服务器要(服务器只读一行计数,总数用本地照片库的张数);平时按上报结果自己扣减
+// 进度只在打开 App、打开面板、待分析取完、同步后照片张数变了、刚上传的分析完时向服务器要(服务器只读一行计数,总数用本地照片库的张数);平时按上报结果自己扣减
 async function refreshStatus() {
   try {
     const s = await api.analysisStatus()
@@ -160,10 +161,11 @@ async function flush() {
   try {
     const res = await api.analysisPost(items)
     const rejected = new Set(res.rejected.map((r) => r.id))
-    // 旧照片存好一张,待分析少一张;新上传的不在之前的总数里,总数加一
+    // 旧照片存好一张,待分析少一张;这批里有刚上传的就重新问一次进度(它们可能已经同步进总数,也可能还没有)
     const saved = items.filter((it) => !rejected.has(it.asset_id))
     const fromBacklog = saved.filter((it) => !uploaded.has(it.asset_id)).length
-    if (state.total !== null && state.pending !== null) set({ total: state.total + (saved.length - fromBacklog), pending: Math.max(0, state.pending - fromBacklog) })
+    if (state.pending !== null) set({ pending: Math.max(0, state.pending - fromBacklog) })
+    if (fromBacklog < saved.length) void refreshStatus()
     for (const r of res.rejected) {
       failed.add(r.id)
       patchRow(r.id, { status: 'failed', error: r.error })
@@ -312,8 +314,14 @@ let started = false
 export function startAnalysis() {
   if (started) return
   started = true
-  void refreshStatus().then(() => {
-    if (background()) void pump()
+  const check = () =>
+    void refreshStatus().then(() => {
+      if (background()) void pump()
+    })
+  check()
+  // 同步回来了新照片(别的设备上传的、打开 App 后才同步到的):马上更新进度、接着分析,不用重开 App
+  onSynced(() => {
+    if (storeSize() !== state.total) check()
   })
   const nav = navigator as Navigator & { getBattery?: () => Promise<{ charging: boolean; addEventListener: (t: string, f: () => void) => void }> }
   nav

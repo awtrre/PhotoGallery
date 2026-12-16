@@ -200,8 +200,6 @@ export default function MapGroup({
     setSharing({ on: true, p: 0 }) // 下载期间分享按钮变成进度环
     try {
       await shareItems(selectedItems, (p) => setSharing({ on: true, p }))
-    } catch (e) {
-      flash(errText(e))
     } finally {
       setSharing({ on: false, p: 0 })
     }

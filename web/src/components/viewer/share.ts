@@ -13,6 +13,7 @@ export function downloadOriginal(item: Item) {
   const a = document.createElement('a')
   a.href = api.downloadUrl(item.id, item.kind === 'video' ? 'video' : 'photo')
   a.rel = 'noopener'
+  a.download = '' // 当下载,不当跳转:不然断网时整个 App 会被跳走(文件名仍按服务器给的)
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -44,93 +45,66 @@ async function fetchOriginal(item: Item, onProgress?: (p: number) => void): Prom
   return new File(chunks, name, { type: MIME[ext] ?? res.headers.get('Content-Type') ?? 'application/octet-stream' })
 }
 
-/** 把已经在内存里的文件存到设备(不再发请求) */
-function saveFile(file: File) {
-  const url = URL.createObjectURL(file)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = file.name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 30000)
-}
-
 /**
- * 分享。苹果:下载原文件(HEIC / MOV 原样分享;下载期间 onProgress 回报 0..1),下载完直接调系统分享栏;
- * 系统分享栏拒绝(下载太久、浏览器收回了点按许可)或失败,就把已经下好的文件存到设备。不是苹果就直接下载。
- * onSheet 在系统分享栏即将弹出时调用。用户自己关掉分享栏不算失败,什么都不做。
+ * 分享。苹果:下载原文件(HEIC / MOV 原样分享;下载期间 onProgress 回报 0..1),下载完直接调系统分享栏。不是苹果就直接下载。只有这两种;
+ * 没成功(断网、服务器出错、用户关掉分享栏、下载太久浏览器不让弹了)都什么都不做,也不提示。
+ * onSheet 在系统分享栏即将弹出时调用。
  */
 export async function shareItem(item: Item, onProgress?: (p: number) => void, onSheet?: () => void): Promise<void> {
-  const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean }
-  if (!isApple() || !nav.share) return downloadOriginal(item)
+  if (!isApple() || !navigator.share) return downloadOriginal(item)
   let file = fileCache.get(item.id)
   if (!file) {
     try {
       file = await fetchOriginal(item, onProgress)
     } catch {
-      return downloadOriginal(item)
+      return
     }
     fileCache.set(item.id, file)
     if (fileCache.size > 3) fileCache.delete(fileCache.keys().next().value!)
   }
   onSheet?.()
-  try {
-    await nav.share({ files: [file] })
-  } catch (e) {
-    if ((e as Error)?.name !== 'AbortError') saveFile(file)
-  }
+  await navigator.share({ files: [file] }).catch(() => {})
 }
 
 // 最近一次"分享多张"下好的文件:分享失败(下载太久、浏览器收回了点按许可)时留着,再点一次分享就是立刻的;分享成功后清掉,不占内存
 let multiCache: { key: string; files: File[] } | null = null
-export const hasCachedOriginals = (ids: string[]) => (ids.length === 1 ? hasCachedOriginal(ids[0]) : multiCache?.key === ids.join('|'))
 
 const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms))
 
 /**
  * 分享多张(相册里 Select 之后)。逻辑和 shareItem 一样:
- * 苹果:把每张的原文件下载到内存(onProgress 报告整体进度 0..1),下载完一次交给系统分享栏;系统分享栏拒绝或失败,就把已经下好的文件逐个存到设备。
- * 不是苹果:逐个下载原文件。只选一张就直接走 shareItem。用户自己关掉分享栏不算失败
+ * 苹果:把每张的原文件下载到内存(onProgress 报告整体进度 0..1),下载完一次交给系统分享栏。
+ * 不是苹果:逐个下载原文件。只选一张就直接走 shareItem。没成功都什么都不做
  */
 export async function shareItems(items: Item[], onProgress?: (p: number) => void, onSheet?: () => void): Promise<void> {
   if (items.length === 0) return
   if (items.length === 1) return shareItem(items[0], onProgress, onSheet)
-  const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean }
   const downloadAll = async () => {
     for (const it of items) {
       downloadOriginal(it)
       await sleep(400) // 浏览器一次性触发很多个下载会拦掉后面的,隔开一点
     }
   }
-  if (!isApple() || !nav.share) return downloadAll()
+  if (!isApple() || !navigator.share) return downloadAll()
   const key = items.map((i) => i.id).join('|')
   let files = multiCache?.key === key ? multiCache.files : null
   if (!files) {
+    files = []
     try {
-      const out: File[] = []
       for (let i = 0; i < items.length; i++) {
-        out.push(fileCache.get(items[i].id) ?? (await fetchOriginal(items[i], (p) => onProgress?.((i + p) / items.length))))
+        files.push(fileCache.get(items[i].id) ?? (await fetchOriginal(items[i], (p) => onProgress?.((i + p) / items.length))))
         onProgress?.((i + 1) / items.length)
       }
-      files = out
-      multiCache = { key, files }
     } catch {
-      return downloadAll()
+      return
     }
+    multiCache = { key, files }
   }
   onSheet?.()
   try {
-    if (nav.canShare && !nav.canShare({ files })) throw new Error('unsupported')
-    await nav.share({ files })
+    await navigator.share({ files })
     multiCache = null
-  } catch (e) {
-    if ((e as Error)?.name === 'AbortError') return
-    for (const f of files) {
-      saveFile(f)
-      await sleep(300)
-    }
-  }
+  } catch {}
 }
 
 /** 复制照片到剪贴板(PNG)。视频不支持。Safari 要求在点击的同一个手势里创建 ClipboardItem,所以传 Promise 进去 */

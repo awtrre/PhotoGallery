@@ -113,7 +113,7 @@ export default function PhotoPicker(props: Props) {
 type BodyProps = { ids: ReadonlySet<string>; pick: (item: Item) => void; count: number; /** 和预先勾上的比有没有改过 */ changed: boolean; firstThumb?: string; onClose: () => void; onConfirm: () => void; level: number; contained: boolean }
 
 function PoolBody({ pool, loading, ids, pick, count, changed, onClose, onConfirm, level, contained }: BodyProps & { pool: Item[]; loading: boolean }) {
-  const preview = usePhotoMenu({ variant: 'preview', onPick: pick }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
+  const preview = usePhotoMenu({ variant: 'preview', onPick: pick, picked: ids }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
   return (
     <Frame canConfirm={count > 0 && changed} onClose={onClose} onConfirm={onConfirm} level={level} contained={contained}>
       <PhotoGrid
@@ -147,7 +147,7 @@ function LibraryBody({ albumId, lock, ids, pick, count, changed, firstThumb, onC
     [albumId, locked, opts, q],
   )
   const photos = useTimeline(src, { snapshot: () => gridRef.current?.snapshot() ?? null })
-  const preview = usePhotoMenu({ variant: 'preview', onPick: pick }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
+  const preview = usePhotoMenu({ variant: 'preview', onPick: pick, picked: ids }) // 长按只把照片放大,没有选项;点放大的照片 = 选它
   const filtered = opts.collection !== null || opts.types.length > 0 || opts.notInAlbum || !opts.showScreenshots // 有筛选时联想里不显示数量
 
   const footer = photos.error ? (

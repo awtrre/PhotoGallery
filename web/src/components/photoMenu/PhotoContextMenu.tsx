@@ -3,6 +3,7 @@ import { Glass } from 'konsta/react'
 import type { Item } from '../../api/types'
 import { type TileRect } from '../PhotoGrid'
 import { FavoriteBadge } from '../common/FavoriteBadge'
+import { CheckBadge } from '../common/CheckBadge'
 import { tapProps } from '../common/tap'
 import { AddToAlbum, AllItemsIcon, ArchiveIcon, Copy, NotPersonIcon, HeartIcon, PhotoIcon, Share, TrashIcon } from '../icons'
 import { softShadow } from '../glassStyle'
@@ -69,7 +70,7 @@ export function TopButton({ icon, label, danger, onClick }: { icon: ReactNode; l
  * 预览图加载好了再盖上去。图标和文字都是普通颜色(没有红色)。
  * 坐标按它自己所在的容器算(在带动画的 sheet 里 fixed 也是相对 sheet 的),所以放在哪里都对得上
  */
-export default function PhotoContextMenu({ target, variant, actions, onClose, onOpen, onPick }: { target: PhotoMenuTarget | null; variant: PhotoMenuVariant; actions: PhotoMenuActions | null; onClose: () => void; /** 点放大的照片:打开查看器(从照片现在的位置飞过去) */ onOpen?: (item: Item, from: TileRect) => void; /** preview(选照片页)里点放大的照片:选中它 */ onPick?: (item: Item) => void }) {
+export default function PhotoContextMenu({ target, variant, actions, onClose, onOpen, onPick, picked = false }: { target: PhotoMenuTarget | null; variant: PhotoMenuVariant; actions: PhotoMenuActions | null; onClose: () => void; /** 点放大的照片:打开查看器(从照片现在的位置飞过去) */ onOpen?: (item: Item, from: TileRect) => void; /** preview(选照片页)里点放大的照片:选中它 */ onPick?: (item: Item) => void; /** 这张已经勾上了:放大的照片上也有蓝勾 */ picked?: boolean }) {
   const root = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState<DOMRect | null>(null)
   const [edges, setEdges] = useState({ top: PREVIEW_TOP, bottom: PREVIEW_BOTTOM })
@@ -81,11 +82,13 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
   const stopWaiting = useRef(() => {})
   const [prevTarget, setPrevTarget] = useState(target)
   const [fav, setFav] = useState<boolean | null>(null) // 菜单里点了收藏 / 取消收藏:缩回格子的照片上马上画上(去掉)小爱心
+  const [picking, setPicking] = useState(false) // 选照片页:点了放大的照片,勾已经改了、正等着缩回去(再点不算)
   if (target !== prevTarget) {
     setPrevTarget(target)
     setSharp(false)
     setOpening('no')
     setFav(null)
+    setPicking(false)
   }
   const onCloseRef = useLatest(onClose)
 
@@ -182,10 +185,11 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
             {...tapProps(() => {
               if (!box) return
               if (variant === 'preview') {
-                // 选照片页:先打上勾,照片再缩回格子(格子上的勾跟着露出来)
-                if (!onPick) return
+                // 选照片页:放大的照片上先打上勾(或去掉),停一下再缩回格子
+                if (!onPick || picking) return
+                setPicking(true)
                 onPick(item)
-                close()
+                window.setTimeout(close, 250)
                 return
               }
               if (!onOpen || opening !== 'no') return
@@ -217,6 +221,7 @@ export default function PhotoContextMenu({ target, variant, actions, onClose, on
               className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${sharp ? 'opacity-100' : 'opacity-0'}`}
             />
             {leaving && (fav ?? item.favorite) && <FavoriteBadge />}
+            {picked && <CheckBadge big={on} />}
           </div>
           {variant !== 'preview' && actions && (
             <Glass

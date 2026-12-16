@@ -127,7 +127,7 @@ export default function Shell() {
   const [uploadOpen, setUploadOpen] = useState(false)
   const uploader = useUploader()
   if (uploadOpen && uploader.tasks.length === 0) setUploadOpen(false) // 记录都清完了:收起列表
-  // 点勾之后重新取一遍时间线:屏幕上的照片留在原位;停在顶部时,新照片补进第一行的空位或在上面多一行,原来的第一张留在原来那一列
+  // 点勾之后重新取一遍时间线:停在顶部时,新照片排在第一格、其他的往后挤;不在顶部时,屏幕上的照片留在原位,新照片加在上面
   const applyUploads = () => {
     const { reload } = uploader.take()
     setUploadOpen(false)

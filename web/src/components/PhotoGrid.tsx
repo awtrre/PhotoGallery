@@ -6,6 +6,7 @@ import ScrollBar from './common/ScrollBar'
 import { LoadingPill } from './common/Loading'
 import { useLongPress } from './common/useLongPress'
 import { FavoriteBadge } from './common/FavoriteBadge'
+import { CheckBadge } from './common/CheckBadge'
 import { useLatest } from '../hooks/useLatest'
 
 const GAP = 12 // 行列单元格间距
@@ -306,13 +307,7 @@ const Tile = memo(function Tile({ item, p, onOpen, onLongPress, hidden, mark }: 
       )}
       {item.favorite && <FavoriteBadge />}
       {/* 选择模式下被选中的照片:右下角蓝色对勾圆圈(白边),和苹果相册一样 */}
-      {mark && (
-        <span className="absolute right-1.5 bottom-1.5 grid h-[21px] w-[21px] place-items-center rounded-full bg-[#007aff] text-white shadow-[0_0_0_1.5px_#fff,0_1px_4px_rgba(0,0,0,0.3)]">
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M5 12.5l4.5 4.5L19 7.5" />
-          </svg>
-        </span>
-      )}
+      {mark && <CheckBadge />}
     </button>
   )
 },
@@ -636,9 +631,9 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
   if (place && place.seq !== placeSeq) {
     setPlaceSeq(place.seq)
     let offsets: Record<number, number> = { 2: 0, 4: 0, 6: 0 }
-    if (!place.center && place.index < items.length) {
-      // 停在顶部时:锚点就在开头几行才让它留在原来那一列(上传后新照片补进第一行的空位,或在上面多一行);否则从头正常排
-      const off = place.top && place.index >= cols * 6 ? 0 : ((((place.col % cols) - place.index) % cols) + cols) % cols
+    // 停在顶部:从第一格开始正常排,新照片在第一格、其他的往后挤;不在顶部:正在看的照片留在原来那一列,新照片加在上面
+    if (!place.center && !place.top && place.index < items.length) {
+      const off = ((((place.col % cols) - place.index) % cols) + cols) % cols
       offsets = alignedOffsets(place.index, cols, off)
     }
     setView((prev) => ({ ...prev, offsets }))
@@ -673,7 +668,7 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
     onScrollTopRef.current?.(el.scrollTop)
   }, [place, width, layouts, cols]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ---- 列表里删掉 / 插入了照片(不是换列表):屏幕中间那张照片留在原位,不让后面的照片整体错一列 ----
+  // ---- 列表里删掉 / 插入了照片(不是换列表):不在顶部时,屏幕中间那张照片留在原位,不让后面的照片整体错一列 ----
   const prevShown = useRef<{ items: Slot[]; lay: LayoutData; seq: number | null }>({ items, lay: EMPTY_LAYOUT, seq: null })
   const relocate = useRef<{ j: number; relY: number } | null>(null)
   useLayoutEffect(() => {
@@ -682,7 +677,12 @@ export default forwardRef<PhotoGridHandle, Props>(function PhotoGrid({ items: li
     if (prev.items === items || prev.seq !== (place?.seq ?? null) || !prev.items.length || !items.length || isGestureActive.current) return
     const el = scroller.current
     const old = prev.lay
-    if (!el || el.scrollTop < 8 || old.cols !== cols || !old.pos.length) return
+    if (!el || old.cols !== cols || !old.pos.length) return
+    if (el.scrollTop < 8) {
+      // 停在顶部:开头的照片变了就从第一格重新排(第一行不留空位)
+      if (items[0]?.id !== prev.items[0]?.id) setView((v) => (Object.values(v.offsets).some(Boolean) ? { ...v, offsets: { 2: 0, 4: 0, 6: 0 } } : v))
+      return
+    }
     const top = el.scrollTop
     const visH = Math.max(1, el.clientHeight - gridPad.current.top - gridPad.current.bottom)
     const mid = top + visH / 2

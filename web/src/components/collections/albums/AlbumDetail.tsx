@@ -206,7 +206,7 @@ export default function AlbumDetail({
     window.setTimeout(() => setToast((t) => (t === text ? null : t)), 2400)
   }
   // 选择模式里长按:只把照片放大,没有选项;点放大的照片 = 勾上 / 取消勾(和点格子一样),照片缩回格子(同 PhotoPicker)
-  const preview = usePhotoMenu({ variant: 'preview', onPick: (item) => onOpen(item) })
+  const preview = usePhotoMenu({ variant: 'preview', onPick: (item) => onOpen(item), picked: selected })
   const stopSelecting = () => {
     setSelecting(false)
     setSelected(new Set())
@@ -262,8 +262,6 @@ export default function AlbumDetail({
     setSharing({ on: true, p: 0 }) // 下载期间分享按钮变成进度环
     try {
       await shareItems(selectedItems, (p) => setSharing({ on: true, p }))
-    } catch (e) {
-      flash(errText(e))
     } finally {
       setSharing({ on: false, p: 0 })
     }

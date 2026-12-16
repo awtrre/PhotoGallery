@@ -29,6 +29,8 @@ type Config = {
   onOpen?: (item: Item, from: TileRect) => void
   /** 选照片页(preview):点放大的照片 = 选中它(打上蓝勾),照片缩回格子 */
   onPick?: (item: Item) => void
+  /** 选照片页:已经勾上的照片(长按放大时照片上也显示蓝勾) */
+  picked?: ReadonlySet<string>
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -72,7 +74,7 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
     const latest = () => cfgRef.current
     actions = {
       copy: item.kind === 'video' ? undefined : () => void copyImage(item).catch(fail),
-      share: () => void shareItem(item).catch(fail),
+      share: () => void shareItem(item),
       favorite: () => setFlag(item, 'favorite'),
       archive: () => {
         const run = () => setFlag(item, 'archived')
@@ -107,7 +109,7 @@ export function usePhotoMenu(cfg: Config): { onLongPress: (item: Item, rect: DOM
 
   const menu = (
     <>
-      <PhotoContextMenu target={target} variant={cfg.variant} actions={actions} onClose={() => setTarget(null)} onOpen={cfg.onOpen && ((item, from) => cfgRef.current.onOpen?.(item, from))} onPick={cfg.onPick && ((item) => cfgRef.current.onPick?.(item))} />
+      <PhotoContextMenu target={target} variant={cfg.variant} actions={actions} onClose={() => setTarget(null)} onOpen={cfg.onOpen && ((item, from) => cfgRef.current.onOpen?.(item, from))} onPick={cfg.onPick && ((item) => cfgRef.current.onPick?.(item))} picked={!!target && !!cfg.picked?.has(target.item.id)} />
       {adding && (
         <div className="fixed inset-0 z-[65]">
           <AddToAlbumSheet photos={[adding]} onDone={() => cfgRef.current.onAlbumsChanged?.()} onError={fail} onClose={() => setAdding(null)} />

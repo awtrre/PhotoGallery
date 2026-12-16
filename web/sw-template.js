@@ -93,8 +93,12 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return
   const url = new URL(req.url)
   if (url.origin !== self.location.origin) return
-  if (req.mode === 'navigate') return e.respondWith(page(req))
   const p = url.pathname
+  // 直接打开的接口和文件(/api/admin/status、下载原文件……)不是页面,照常走网络:不然打开的全是首页
+  if (req.mode === 'navigate') {
+    if (!p.startsWith('/api/') && !p.startsWith('/media/')) e.respondWith(page(req))
+    return
+  }
   if (p.startsWith('/assets/')) {
     // 分析模型很大,自己有缓存;预先存了的 wasm(本地照片库的 sqlite3.wasm)照样从这里取,断网也要能开数据库
     if (/\.(onnx|wasm)$/.test(p) && !PRECACHE.includes(p)) return

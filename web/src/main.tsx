@@ -8,6 +8,7 @@ import { installHScrollDrag } from './components/common/hscrollDrag'
 import { installSystemBars } from './components/common/systemBars'
 import { startAnalysis } from './analysis/analyzer'
 import { startStore } from './lib/photoStore'
+import { installImageRetry } from './lib/retryImages'
 
 // 深浅色 + Safari 顶部状态栏、底部地址栏的颜色(见 systemBars.ts)
 installSystemBars()
@@ -18,6 +19,8 @@ installKeyboardSafe()
 // 横着滚的一排:电脑上用鼠标拖动也能滚
 installHScrollDrag()
 
+// 没加载出来的图片,网络恢复后自动重取
+installImageRetry()
 
 // 除了输入框,哪里都不让开始选中文字(长按出现蓝色选框);CSS 的 user-select 之外再保险一层
 const editable = (t: EventTarget | null) => t instanceof Element && !!t.closest('input, textarea, [contenteditable="true"]')
