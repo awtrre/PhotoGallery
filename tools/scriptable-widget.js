@@ -49,9 +49,7 @@ async function setup() {
 /** 取一张新的并存下来。返回 false = 还没填过,或者密钥不对 */
 async function refresh() {
   if (!/^https:\/\//.test(get(KEY_SITE))) return false
-  // 要一张正好这么多像素的,显示时不用再放大缩小
-  const px = (v) => Math.round(v * Device.screenScale())
-  const req = new Request(`${get(KEY_SITE)}/api/widget/featured?w=${px(size.width)}&h=${px(size.height)}`)
+  const req = new Request(get(KEY_SITE) + '/api/widget/featured')
   req.headers = { Authorization: `Bearer ${get(KEY_TOKEN)}` }
   req.timeoutInterval = 20
   try {
@@ -71,7 +69,7 @@ async function refresh() {
   return true
 }
 
-/** 照片铺满,下半截渐渐压暗,让字看得清 */
+/** 照片按小组件的大小裁好、缩好(在手机上做),下半截渐渐压暗,让字看得清 */
 function background() {
   const photo = fm.readImage(imageFile)
   const k = Math.max(size.width / photo.size.width, size.height / photo.size.height)
