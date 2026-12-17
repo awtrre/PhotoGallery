@@ -45,11 +45,22 @@ const ready = () => {
   startAnalysis()
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    {/* 访问口令(后端没设就直接打开);照片分析:旧照片在充电时后台补(见 analysis/analyzer.ts),登录后才启动;本地照片库也是登录后才同步(见 lib/photoStore) */}
-    <AuthGate onReady={ready}>
-      <App />
-    </AuthGate>
-  </StrictMode>,
-)
+const start = () =>
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      {/* 访问口令(后端没设就直接打开);照片分析:旧照片在充电时后台补(见 analysis/analyzer.ts),登录后才启动;本地照片库也是登录后才同步(见 lib/photoStore) */}
+      <AuthGate onReady={ready}>
+        <App />
+      </AuthGate>
+    </StrictMode>,
+  )
+
+// 看不见的时候先不启动,等页面第一次显示出来:后台标签页、系统偷偷打开的网页(Safari 阅读列表会在后台反复打开来抓标题,
+// 每秒十几个请求,一小时用掉近一半的每日额度)都不发请求
+if (document.visibilityState === 'visible') start()
+else
+  document.addEventListener('visibilitychange', function shown() {
+    if (document.visibilityState !== 'visible') return
+    document.removeEventListener('visibilitychange', shown)
+    start()
+  })

@@ -18,7 +18,7 @@
 //   CLOUDFLARE_API_TOKEN(必填)  CLOUDFLARE_ACCOUNT_ID(账号下只有一个时可以不填)
 //   SITE_DOMAIN  WORKER_NAME  D1_NAME  R2_BUCKET  R2_LOCATION  QUEUE_NAME  DLQ_NAME
 //   TZ_OFFSET_MINUTES  GEO_CONTACT  LOCK_WALLPAPER                         (Worker 的 vars)
-//   PASSCODE  SESSION_SECRET  UPLOAD_TOKEN  ADMIN_TOKEN                    (Worker 的 secrets)
+//   PASSCODE  SESSION_SECRET  UPLOAD_TOKEN  ADMIN_TOKEN  WIDGET_TOKEN      (Worker 的 secrets)
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -172,7 +172,7 @@ try {
   existing = [] // Worker 还没部署过
 }
 const secrets = {}
-for (const k of ['PASSCODE', 'SESSION_SECRET', 'UPLOAD_TOKEN', 'ADMIN_TOKEN']) if (env(k)) secrets[k] = env(k)
+for (const k of ['PASSCODE', 'SESSION_SECRET', 'UPLOAD_TOKEN', 'ADMIN_TOKEN', 'WIDGET_TOKEN']) if (env(k)) secrets[k] = env(k)
 const passcodeOn = !!secrets.PASSCODE || existing.includes('PASSCODE')
 if (passcodeOn && !secrets.SESSION_SECRET && !existing.includes('SESSION_SECRET')) secrets.SESSION_SECRET = randomBytes(32).toString('base64url')
 if (secrets.PASSCODE && !/^\d{6}$/.test(secrets.PASSCODE)) warn('PASSCODE 建议是 6 位数字(锁屏页是数字键盘)')

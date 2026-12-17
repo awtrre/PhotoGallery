@@ -5,7 +5,8 @@
 // - 设了 PASSCODE(必须同时设 SESSION_SECRET):网页先在锁屏页输口令,换一个签名 cookie;
 //   除 /api/auth/* 外的 /api/* 和 /media/* 都要这个 cookie。照片改由 /media/<key> 从 R2 读出来给(不再给公开域名的地址)。
 //   iOS 快捷指令这类不能登录的,用请求头 Authorization: Bearer <UPLOAD_TOKEN> 上传(只能上传);
-//   /api/admin/* 另外认 Authorization: Bearer <ADMIN_TOKEN>(curl 用)。两个 token 都不设就只认 cookie。
+//   桌面小组件用 Authorization: Bearer <WIDGET_TOKEN> 取随机一张精选(只有这一个接口);
+//   /api/admin/* 另外认 Authorization: Bearer <ADMIN_TOKEN>(curl 用)。这些 token 都不设就只认 cookie。
 // 这些都用 `wrangler secret put <名字>` 设置,不写进代码库。
 
 import type { Context, Hono, MiddlewareHandler } from 'hono'
@@ -19,6 +20,7 @@ export type AuthEnv = {
   SESSION_SECRET?: string
   UPLOAD_TOKEN?: string
   ADMIN_TOKEN?: string
+  WIDGET_TOKEN?: string
   /** 锁屏背景用哪张照片(资产 id);不设就用最近一张精选 */
   LOCK_WALLPAPER?: string
 }
@@ -111,6 +113,7 @@ export const requireAuth: MiddlewareHandler<{ Bindings: AuthEnv }> = async (c, n
   }
   if (isUploadRoute(c) && (await bearerIs(c, c.env.UPLOAD_TOKEN))) return next()
   if (c.req.path.startsWith('/api/admin/') && (await bearerIs(c, c.env.ADMIN_TOKEN))) return next()
+  if (c.req.method === 'GET' && c.req.path === '/api/widget/featured' && (await bearerIs(c, c.env.WIDGET_TOKEN))) return next()
   return c.json({ success: false, error: 'Passcode required' }, 401)
 }
 

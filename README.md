@@ -82,6 +82,7 @@ Settings → Secrets and variables → Actions:
 | `PASSCODE` | Recommended | A 6-digit passcode. Without it the library is public: anyone who opens the site sees everything |
 | `SESSION_SECRET` | | Signing key for the session cookie. Generated and stored in the Worker if omitted; it is never replaced afterwards |
 | `UPLOAD_TOKEN` | | For tools that can't log in, such as an iOS Shortcut (upload only) |
+| `WIDGET_TOKEN` | | For the iPhone Home Screen widget (can only fetch a random Featured Photo) |
 | `ADMIN_TOKEN` | | For calling `/api/admin/*` with curl |
 
 Secrets you leave empty don't overwrite values already set on the Worker (you can also change them in the Cloudflare dashboard).
@@ -145,6 +146,8 @@ Photos live under `Photos/` in the R2 bucket, named by capture date: `Photos/202
 
 Supported: HEIC / JPEG / PNG / WebP / GIF / AVIF / TIFF / DNG and MOV / MP4 / M4V / WebM / MKV / 3GP. A photo and a video with the same name are paired as a Live Photo. The daily cron also rescans to pick up anything missed.
 
+**iPhone Home Screen widget**: [`tools/scriptable-widget.js`](tools/scriptable-widget.js) shows a random Featured Photo using the free [Scriptable](https://scriptable.app) app. Paste it into a new script, run it once to enter your site address and `WIDGET_TOKEN`, then add a Scriptable widget.
+
 Each photo uses 2 Cloudflare Images transformations (thumbnail and preview; the free allowance is 5000 a month), so at most 300 new files are imported per day (`CONFIG.SCAN_DAILY_LIMIT`); the rest wait for the next day. Importing a few thousand existing photos takes several days; raise the limit if you pay for Images.
 
 Importing reads EXIF (time, location, camera), makes a thumbnail and preview (Cloudflare Images), transcodes video and grabs a still (Cloudflare Media), tags with Workers AI, and reverse-geocodes. The photo then waits for a browser to compute its embedding and faces.
@@ -158,7 +161,7 @@ With `PASSCODE` set:
 - The site opens on a lock screen asking for 6 digits. Logging in sets a long-lived `__Host-pg_session` cookie (HttpOnly, Secure, SameSite)
 - After 5 wrong attempts the IP is locked out for 1 minute, then 5 minutes, 15 minutes, 1 hour (tracked in D1's `auth_attempts`), on top of the WAF rate limit
 - All of `/api/*` and `/media/*` (originals, thumbnails, video) require login. Photos are always read from R2 by the Worker and served same-origin from `/media/`, so no CORS setup is needed
-- `UPLOAD_TOKEN` can only call the upload endpoints; `ADMIN_TOKEN` can only call `/api/admin/*`
+- `UPLOAD_TOKEN` can only call the upload endpoints; `WIDGET_TOKEN` can only fetch a random Featured Photo; `ADMIN_TOKEN` can only call `/api/admin/*`
 - Changing `SESSION_SECRET` logs out every device
 
 **If your bucket had a public domain** (R2 → bucket → Settings → Public access / Custom Domains), turn it off once the passcode is on; otherwise anyone who knows a file's address can open the original and bypass the passcode.

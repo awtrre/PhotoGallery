@@ -1562,6 +1562,40 @@ app.post('/api/admin/derive', async (c) => {
   }
 })
 
+// 手机桌面小组件(tools/scriptable-widget.js):随机一张精选(最近 30 天加进来的,不含视频、归档)。直接回图片本身,
+// 时间、地点放在响应头里,小组件的密钥就只用开放这一个接口。?w= &h= 小组件的像素大小:从原图裁成正好这么大(最清楚);
+// 没给、原图太大或转换失败就回预览图。没有精选时 404
+app.get('/api/widget/featured', async (c) => {
+  try {
+    const row = await c.env.photogallery_d1
+      .prepare(`SELECT id, key_original, taken_at, location FROM featured f CROSS JOIN assets ON assets.id = f.asset_id
+        WHERE f.removed = 0 AND f.added_at > ?1 AND archived = 0 AND kind != 'video' ORDER BY random() LIMIT 1`)
+      .bind(Date.now() - F.SHOW_DAYS * DAY_MS)
+      .first<{ id: string; key_original: string; taken_at: number; location: string | null }>()
+    if (!row) return c.json({ success: false, error: 'No featured photos' }, 404)
+    const l = parseLocation(row.location)
+    const headers = {
+      'Cache-Control': 'no-store',
+      'X-Taken-At': String(row.taken_at),
+      'X-Place': encodeURIComponent(l?.area ?? l?.name ?? l?.district ?? l?.place ?? l?.province ?? l?.country ?? ''),
+    }
+    const [width, height] = [c.req.query('w'), c.req.query('h')].map((v) => Math.min(1600, Math.round(Number(v) || 0)))
+    if (width >= 100 && height >= 100 && !isVideoKey(row.key_original)) {
+      try {
+        const image = await transformImage(c.env, row.key_original, '小组件', { width, height, fit: 'cover' }, { format: 'image/jpeg', quality: 92 })
+        return new Response(image, { headers: { ...headers, 'Content-Type': 'image/jpeg' } })
+      } catch (e) {
+        console.warn('[小组件] 用预览图代替', e)
+      }
+    }
+    const obj = await c.env.R2_BUCKET.get(derivedKeys(row.id).preview)
+    if (!obj) return c.json({ success: false, error: 'Preview not found' }, 404)
+    return new Response(obj.body, { headers: { ...headers, 'Content-Type': 'image/webp' } })
+  } catch (error) {
+    return c.json({ success: false, error: String(error) }, 500)
+  }
+})
+
 // 从精选里移除:以后不再抽到;照片分的隐式偏好记 0、所在瞬间的显著性 ×0.7(5.7),所以把这些照片所在的逻辑日标记重算。body: { ids }
 app.post('/api/featured/remove', async (c) => {
   const ids = readIds(await c.req.json().catch(() => null))
@@ -3747,8 +3781,12 @@ function transformError(label: string, key: string, e: unknown): Error {
 /** Images 绑定一次最多吃这么大的原图 */
 const IMAGES_INPUT_MAX = 20 * 1024 * 1024
 
-/** 照片封面(缩略图 / 预览图):用 Images 绑定直接从 R2 读原图转换,不经过公开域名 */
-async function makeCover(env: Bindings, key: string, width: number, label: string): Promise<ArrayBuffer> {
+/** 照片封面(缩略图 / 预览图) */
+const makeCover = (env: Bindings, key: string, width: number, label: string) =>
+  transformImage(env, key, label, { width, fit: 'scale-down' }, { format: 'image/webp', quality: 85 }) // 不写 quality 会出无损 WebP,大好几倍
+
+/** 用 Images 绑定直接从 R2 读原图转换,不经过公开域名 */
+async function transformImage(env: Bindings, key: string, label: string, transform: ImageTransform, output: ImageOutputOptions): Promise<ArrayBuffer> {
   const obj = await env.R2_BUCKET.get(key)
   if (!obj) throw new PermanentError(`[${label}] 原文件不存在: ${key}`)
   if (obj.size > IMAGES_INPUT_MAX) {
@@ -3756,7 +3794,7 @@ async function makeCover(env: Bindings, key: string, width: number, label: strin
     throw new PermanentError(`[${label}] 原图超过 ${IMAGES_INPUT_MAX / 1024 / 1024}MB,Images 绑定处理不了: ${key}`)
   }
   try {
-    const out = await env.IMAGES.input(obj.body).transform({ width, fit: 'scale-down' }).output({ format: 'image/webp', quality: 85 }) // 不写 quality 会出无损 WebP,大好几倍
+    const out = await env.IMAGES.input(obj.body).transform(transform).output(output)
     return await new Response(out.image()).arrayBuffer()
   } catch (e) {
     throw transformError(label, key, e)

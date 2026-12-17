@@ -80,6 +80,7 @@ Settings → Secrets and variables → Actions:
 | `PASSCODE` | 建议 | 6 位数字口令。不设就是公开相册，谁打开都能看 |
 | `SESSION_SECRET` | | 会话 cookie 的签名密钥。不填会自动生成一个，存在 Worker 里，以后不会换 |
 | `UPLOAD_TOKEN` | | iOS 快捷指令这类不能登录的工具上传用(只能上传) |
+| `WIDGET_TOKEN` | | iPhone 桌面小组件用(只能随机取一张精选照片) |
 | `ADMIN_TOKEN` | | 用 curl 调 `/api/admin/*` 用 |
 
 Secrets 不填的项，不会改 Worker 上已有的值(可以直接在 Cloudflare 后台改)。
@@ -143,6 +144,8 @@ CLOUDFLARE_API_TOKEN=... SITE_DOMAIN=photos.example.com PASSCODE=123456 node scr
 
 支持 HEIC / JPEG / PNG / WebP / GIF / AVIF / TIFF / DNG 和 MOV / MP4 / M4V / WebM / MKV / 3GP。同名的照片 + 视频自动配成 Live Photo。每天早上的 cron 还会再扫一遍，补上漏掉的文件。
 
+**iPhone 桌面小组件**:[`tools/scriptable-widget.js`](tools/scriptable-widget.js) 用免费的 [Scriptable](https://scriptable.app) App 在桌面上随机显示一张精选照片。把内容贴进新脚本，运行一次，填网址和 `WIDGET_TOKEN`，再添加 Scriptable 小组件。
+
 每张照片做缩略图和预览图要用 2 次 Cloudflare Images 转换(免费额度每月 5000 次),所以每天最多入库 300 个新文件(`CONFIG.SCAN_DAILY_LIMIT`),多出来的排到第二天。一次导入几千张的存量会分好几天跑完;付费了可以调大。
 
 入库做的事：读 EXIF(时间、地点、相机)、生成缩略图和预览图(Cloudflare Images)、视频转码和截帧(Cloudflare Media)、Workers AI 打标签、反向地理编码。之后照片进"待分析",等浏览器来算向量和人脸。
@@ -156,7 +159,7 @@ CLOUDFLARE_API_TOKEN=... SITE_DOMAIN=photos.example.com PASSCODE=123456 node scr
 - 打开网页先看到锁屏页，输入 6 位数字。登录后发一个 `__Host-pg_session` cookie(HttpOnly、Secure、SameSite),长期有效
 - 输错 5 次后按 IP 锁定 1 分钟、5 分钟、15 分钟、1 小时(记在 D1 的 `auth_attempts`),外加 WAF 的限速
 - 所有 `/api/*` 和 `/media/*`(原图、缩略图、视频)都要登录。照片一律由 Worker 读 R2 后从同源的 `/media/` 返回，不需要配 CORS
-- `UPLOAD_TOKEN` 只能调上传接口;`ADMIN_TOKEN` 只能调 `/api/admin/*`
+- `UPLOAD_TOKEN` 只能调上传接口;`WIDGET_TOKEN` 只能随机取一张精选照片;`ADMIN_TOKEN` 只能调 `/api/admin/*`
 - 改 `SESSION_SECRET` 会让所有设备都要重新输口令
 
 **如果你的桶以前绑过公开域名**(R2 → 桶 → Settings → Public access / Custom Domains),开了口令后记得关掉，否则知道地址的人可以绕过口令直接打开原图。
