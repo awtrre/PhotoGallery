@@ -3,7 +3,7 @@
 //   新的 Service Worker 不抢着接管:等 App 完全关掉(没有开着的页面)才换上,下次打开就是新版本。
 //   这样开着的旧页面要用的程序文件(按需加载的那些)不会被中途删掉
 // - /assets/ 下的程序文件:文件名带哈希、内容不会变,存着就直接用;新版本换上时清掉旧版本的
-// - 缩略图:看过就存着,直接用(断网也有);存了超过一天的在后台再取一次,照片改过(旋转等)也能换上新的
+// - 缩略图:看过就存着,直接用(断网也有);存了超过 30 天的在后台再取一次,照片改过(旋转等)也能换上新的(临时视频封面按服务端短 max-age 刷新)
 // - 预览图:最近看过的 300 张,同上
 // - 其他(/api/、视频、原图、分析模型)不管,照常走网络
 /* global self, caches, fetch, Response, URL */
@@ -13,7 +13,7 @@ const PAGE = 'page'
 const THUMBS = 'thumbs'
 const PREVIEWS = 'previews'
 const PREVIEW_MAX = 300
-const STALE_MS = 86_400_000
+const STALE_MS = 30 * 86_400_000
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -50,6 +50,13 @@ async function trim(cache, max) {
   for (let i = 0; i < keys.length - max; i++) await cache.delete(keys[i])
 }
 
+/** 缓存多久后在后台刷新:默认 30 天;若服务端明确给了短于 1 天的 max-age(如临时视频封面 5 分钟)就按服务端 */
+const staleMs = (res) => {
+  const m = (res.headers.get('cache-control') || '').match(/max-age=(\d+)/)
+  const sec = m ? Number(m[1]) : 0
+  return sec > 0 && sec < 86400 ? sec * 1000 : STALE_MS
+}
+
 /** 照片小图:存着就用(老了在后台更新),没有就取来存上 */
 async function image(req, name, max) {
   const cache = await caches.open(name)
@@ -63,7 +70,7 @@ async function image(req, name, max) {
     return res
   }
   if (hit) {
-    if (Date.now() - Number(hit.headers.get('x-sw-at') || 0) > STALE_MS) refresh().catch(() => {})
+    if (Date.now() - Number(hit.headers.get('x-sw-at') || 0) > staleMs(hit)) refresh().catch(() => {})
     return hit
   }
   return refresh()

@@ -239,9 +239,9 @@ export function authRoutes<E extends { Bindings: AuthEnv }>(hono: Hono<E>) {
     obj.writeHttpMetadata(h)
     h.set('ETag', obj.httpEtag)
     h.set('Accept-Ranges', 'bytes')
-    // 对象自己带了缓存期限(视频截帧做的临时封面 5 分钟)就照它,否则浏览器缓存一天;private:不让中间的共享缓存存
+    // 对象自己带了缓存期限(视频截帧做的临时封面 5 分钟)就照它,否则浏览器缓存 30 天;private:不让中间的共享缓存存
     const own = obj.httpMetadata?.cacheControl?.match(/max-age=(\d+)/)?.[1]
-    h.set('Cache-Control', `private, max-age=${own ?? 86400}`)
+    h.set('Cache-Control', `private, max-age=${own ?? 2592000}`)
     if (!h.has('Content-Type') && isVideoKey(key)) h.set('Content-Type', 'video/mp4')
     if (!('body' in obj)) return new Response(null, { status: 304, headers: h })
     const range = obj.range as { offset?: number; length?: number; suffix?: number } | undefined
